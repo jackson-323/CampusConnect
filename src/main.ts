@@ -23,14 +23,17 @@ import {
   deleteDoc,
   updateDoc,
   serverTimestamp,
+  Timestamp,
   query,
   orderBy,
+  limit,
   onSnapshot,
   getDoc,
   getDocs,
   where,
   documentId,
   runTransaction,
+  writeBatch,
   type DocumentData,
   type DocumentSnapshot
 } from "firebase/firestore";
@@ -43,6 +46,18 @@ import * as L from "leaflet";
 import "./style.css";
 
 type StudentRole = "student" | "moderator" | "admin";
+type AdminRole = "superAdmin" | "administrator" | "moderator";
+type AdminPermission =
+  | "manageStudents"
+  | "moderateCommunities"
+  | "manageMarketplaceListings"
+  | "manageOpportunities"
+  | "manageCampusInformation"
+  | "manageSafetyReports"
+  | "manageSafetyAlerts"
+  | "managePlatformAnnouncements";
+type CurrentRole = "student" | "platformOwner" | AdminRole;
+type AdminAssignmentStatus = "active" | "suspended" | "revoked";
 type VerificationStatus = "unverified" | "pending" | "verified" | "rejected";
 
 type StudentProfile = {
@@ -101,6 +116,32 @@ const MASENO = {
   lat: -0.003512557416272161,
   lng: 34.60378890590884
 };
+const PLATFORM_OWNER_UID = "ssNAKar9yFTD5i2YsyzN2MxqZJv1";
+const ADMIN_PERMISSIONS: AdminPermission[] = [
+  "manageStudents",
+  "moderateCommunities",
+  "manageMarketplaceListings",
+  "manageOpportunities",
+  "manageCampusInformation",
+  "manageSafetyReports",
+  "manageSafetyAlerts",
+  "managePlatformAnnouncements"
+];
+const ADMIN_PERMISSION_LABELS: Record<AdminPermission, string> = {
+  manageStudents: "Manage student accounts",
+  moderateCommunities: "Moderate communities",
+  manageMarketplaceListings: "Manage marketplace listings",
+  manageOpportunities: "Manage opportunities",
+  manageCampusInformation: "Manage campus information",
+  manageSafetyReports: "Manage safety reports",
+  manageSafetyAlerts: "Manage safety alerts",
+  managePlatformAnnouncements: "Manage platform announcements"
+};
+const ADMIN_ROLE_LABELS: Record<AdminRole, string> = {
+  superAdmin: "Super Admin",
+  administrator: "Administrator",
+  moderator: "Moderator"
+};
 const ORS_API_KEY = import.meta.env.VITE_ORS_API_KEY;
 const hostelIcon = L.icon({
   iconUrl: hostelImg,
@@ -124,8 +165,11 @@ const app = document.querySelector("#app") as HTMLElement;
 
 let currentUser: User | null = null;
 let currentProfile: StudentProfile | null = null;
-let currentRole: StudentRole = "student";
-let currentIsAdmin = false;
+let currentRole: CurrentRole = "student";
+let currentIsPlatformOwner = false;
+let currentAdminAssignmentStatus: AdminAssignmentStatus | null = null;
+let currentAssignedAdminRole: AdminRole | null = null;
+let currentPermissions: AdminPermission[] = [];
 let currentUsername: string | null = null;
 let currentEmail: string | null = null;
 let registrationInProgress = false;
@@ -135,6 +179,7 @@ let studentDiscoveryUnsubscribe: (() => void) | null = null;
 let discoveryConnectionsUnsubscribe: (() => void) | null = null;
 let connectionScreenUnsubscribe: (() => void) | null = null;
 let profileConnectionUnsubscribe: (() => void) | null = null;
+let adminAssignmentUnsubscribe: (() => void) | null = null;
 
 function isStudentRole(value: unknown): value is StudentRole {
   return value === "student" || value === "moderator" || value === "admin";
@@ -143,6 +188,23 @@ function isStudentRole(value: unknown): value is StudentRole {
 function normalizeRole(value: unknown): StudentRole {
   if (isStudentRole(value)) return value;
   return "student";
+}
+
+function isAdminRole(value: unknown): value is AdminRole {
+  return value === "superAdmin" || value === "administrator" || value === "moderator";
+}
+
+function isAdminAssignmentStatus(value: unknown): value is AdminAssignmentStatus {
+  return value === "active" || value === "suspended" || value === "revoked";
+}
+
+function normalizeAdminPermissions(value: unknown): AdminPermission[] {
+  if (!Array.isArray(value)) return [];
+  return [...new Set(value.flatMap((permission): AdminPermission[] => {
+    if (typeof permission !== "string") return [];
+    const knownPermission = ADMIN_PERMISSIONS.find((candidate) => candidate === permission);
+    return knownPermission ? [knownPermission] : [];
+  }))];
 }
 
 function normalizeVerificationStatus(value: unknown): VerificationStatus {
@@ -287,13 +349,85 @@ async function loadStudentProfile(user: User): Promise<StudentProfile> {
 
 function clearAuthState() {
   stopConnectionUiListeners();
+  adminAssignmentUnsubscribe?.();
+  adminAssignmentUnsubscribe = null;
   currentUser = null;
   currentProfile = null;
   currentRole = "student";
-  currentIsAdmin = false;
+  currentIsPlatformOwner = false;
+  currentAdminAssignmentStatus = null;
+  currentAssignedAdminRole = null;
+  currentPermissions = [];
   currentUsername = null;
   currentEmail = null;
   authProfileError = null;
+}
+
+function applyAuthorization(user: User, assignment?: DocumentData): void {
+  currentAdminAssignmentStatus = null;
+  currentAssignedAdminRole = null;
+  currentPermissions = [];
+  currentIsPlatformOwner = user.uid === PLATFORM_OWNER_UID;
+  if (currentIsPlatformOwner) {
+    currentRole = "platformOwner";
+    return;
+  }
+
+  if (
+    assignment?.uid === user.uid &&
+    isAdminRole(assignment.role) &&
+    isAdminAssignmentStatus(assignment.status)
+  ) {
+    currentAdminAssignmentStatus = assignment.status;
+    currentAssignedAdminRole = assignment.role;
+    currentRole = assignment.status === "active" ? assignment.role : "student";
+    if (assignment.status === "active") {
+      currentPermissions = normalizeAdminPermissions(assignment.permissions);
+    }
+    return;
+  }
+  currentRole = "student";
+}
+
+function watchAuthorization(user: User): Promise<void> {
+  adminAssignmentUnsubscribe?.();
+  adminAssignmentUnsubscribe = null;
+
+  if (user.uid === PLATFORM_OWNER_UID) {
+    applyAuthorization(user);
+    return Promise.resolve();
+  }
+
+  return new Promise((resolve) => {
+    let initialSnapshot = true;
+    adminAssignmentUnsubscribe = onSnapshot(
+      doc(db, "adminAssignments", user.uid),
+      (snapshot) => {
+        applyAuthorization(user, snapshot.exists() ? snapshot.data() : undefined);
+        if (initialSnapshot) {
+          initialSnapshot = false;
+          resolve();
+        } else if (currentUser?.uid === user.uid) {
+          showApp();
+        }
+      },
+      (error) => {
+        console.error("Could not load administrator assignment:", error);
+        currentRole = "student";
+        currentAdminAssignmentStatus = null;
+        currentAssignedAdminRole = null;
+        currentPermissions = [];
+        if (initialSnapshot) {
+          initialSnapshot = false;
+          adminAssignmentUnsubscribe?.();
+          adminAssignmentUnsubscribe = null;
+          resolve();
+        } else if (currentUser?.uid === user.uid) {
+          showApp();
+        }
+      }
+    );
+  });
 }
 
 onAuthStateChanged(auth, async (user) => {
@@ -305,6 +439,8 @@ onAuthStateChanged(auth, async (user) => {
   }
 
   stopConnectionUiListeners();
+  adminAssignmentUnsubscribe?.();
+  adminAssignmentUnsubscribe = null;
   if (pendingRegistrationProfile?.uid === user.uid) {
     showPendingRegistrationProfile();
     return;
@@ -317,11 +453,10 @@ onAuthStateChanged(auth, async (user) => {
 
     currentUser = user;
     currentProfile = profile;
-    const token = await user.getIdTokenResult();
-    currentIsAdmin = token.claims.admin === true;
-    currentRole = currentIsAdmin ? "admin" : "student";
     currentUsername = profile.username;
     currentEmail = user.email;
+    await watchAuthorization(user);
+    if (auth.currentUser?.uid !== user.uid) return;
     authProfileError = null;
     showApp();
     void ensurePublicProfileRecord();
@@ -329,13 +464,27 @@ onAuthStateChanged(auth, async (user) => {
     if (auth.currentUser?.uid !== user.uid) return;
     console.error("Could not load student profile:", error);
     currentUser = user;
-    authProfileError = "Your account is signed in, but your student profile could not be loaded. Check your connection or Firestore access, then try again.";
+    authProfileError = "Your account is signed in, but its student profile could not be loaded. Check your connection or Firestore access, then try again.";
     showProfileLoadError();
   }
 });
 
 function isAdmin() {
-  return currentIsAdmin;
+  return currentIsPlatformOwner || currentRole !== "student";
+}
+
+function hasPermission(permission: AdminPermission): boolean {
+  return currentIsPlatformOwner || currentPermissions.includes(permission);
+}
+
+function currentRoleLabel(): string {
+  if (currentRole === "platformOwner") return "Platform Owner";
+  if (currentAdminAssignmentStatus === "suspended" && currentAssignedAdminRole) {
+    return `${ADMIN_ROLE_LABELS[currentAssignedAdminRole]} (Suspended)`;
+  }
+  if (currentAdminAssignmentStatus === "revoked") return "Student (Admin access revoked)";
+  if (currentRole === "student") return "Student";
+  return ADMIN_ROLE_LABELS[currentRole];
 }
 
 function uniqueUserDocuments<T extends { id: string; data: () => DocumentData }>(
@@ -927,11 +1076,9 @@ function showProfileLoadError(): void {
       if (auth.currentUser?.uid !== user.uid) return;
       currentUser = user;
       currentProfile = profile;
-      const token = await user.getIdTokenResult();
-      currentIsAdmin = token.claims.admin === true;
-      currentRole = currentIsAdmin ? "admin" : "student";
       currentUsername = profile.username;
       currentEmail = user.email;
+      await watchAuthorization(user);
       authProfileError = null;
       showApp();
     } catch (error) {
@@ -956,6 +1103,10 @@ function completeRegistration(user: User, profile: StudentProfile): void {
   currentUser = user;
   currentProfile = profile;
   currentRole = "student";
+  currentIsPlatformOwner = false;
+  currentAdminAssignmentStatus = null;
+  currentAssignedAdminRole = null;
+  currentPermissions = [];
   currentUsername = profile.username;
   currentEmail = profile.email;
   authProfileError = null;
@@ -1333,35 +1484,40 @@ function animateCountUp(el: HTMLElement, target: number, duration = 1200) {
 }
 
 async function loadDashboardStats() {
-  try {
-    const [publicProfilesSnap, hostelsSnap, annSnap] = await Promise.all([
-      getDocs(query(collection(db, "publicProfiles"), where("discoverable", "==", true))),
-      getDocs(collection(db, "hostels")),
-      getDocs(collection(db, "announcements"))
-    ]);
+  const statKeys = ["hostels", "announcements", "active"] as const;
+  const results = await Promise.allSettled([
+    getDocs(collection(db, "hostels")).then((snapshot) => snapshot.size),
+    getDocs(collection(db, "announcements")).then((snapshot) => snapshot.size),
+    getDocs(query(collection(db, "publicProfiles"), where("discoverable", "==", true)))
+      .then((snapshot) => snapshot.size)
+  ]);
 
-    const stats: Record<string, number> = {
-      hostels: hostelsSnap.size,
-      announcements: annSnap.size,
-      active: publicProfilesSnap.size,
-    };
-
-    if (isAdmin()) {
-      const usersSnap = await getDocs(collection(db, "users"));
-      stats.users = uniqueUserDocuments(usersSnap.docs).length;
+  results.forEach((result, index) => {
+    const key = statKeys[index];
+    const element = document.querySelector(`[data-stat="${key}"]`) as HTMLElement | null;
+    if (result.status === "fulfilled") {
+      if (element) animateCountUp(element, result.value);
+    } else {
+      console.error(`Could not load ${key} dashboard count:`, result.reason);
+      if (element) element.textContent = "—";
     }
+  });
 
-    Object.entries(stats).forEach(([key, value]) => {
-      const el = document.querySelector(`[data-stat="${key}"]`) as HTMLElement;
-      if (el) animateCountUp(el, value);
-    });
-  } catch (err) {
-    console.error("Stats load error:", err);
+  if (hasPermission("manageStudents")) {
+    try {
+      const usersSnap = await getDocs(collection(db, "users"));
+      const usersElement = document.querySelector('[data-stat="users"]') as HTMLElement | null;
+      if (usersElement) animateCountUp(usersElement, uniqueUserDocuments(usersSnap.docs).length);
+    } catch (error) {
+      console.error("Could not load student dashboard count:", error);
+      const usersElement = document.querySelector('[data-stat="users"]') as HTMLElement | null;
+      if (usersElement) usersElement.textContent = "—";
+    }
   }
 }
 
 function showAdminStudents() {
-  if (!isAdmin()) {
+  if (!hasPermission("manageStudents")) {
     showProfile();
     return;
   }
@@ -1398,13 +1554,397 @@ function showAdminStudents() {
           <div class="text-left">
             <p class="font-semibold">${user.username || "Unknown"}</p>
             <p class="text-xs text-white/50">${user.email || ""}</p>
-            ${user.role === "admin" ? '<span class="inline-block mt-1 bg-gradient-to-r from-purple-600 to-rose-600 px-2 py-0.5 rounded-full text-[10px] font-bold">ADMIN</span>' : ""}
           </div>
         </div>
       `;
       list.appendChild(div);
     });
   });
+}
+
+function defaultPermissionsForRole(role: AdminRole): AdminPermission[] {
+  if (role === "superAdmin") return [...ADMIN_PERMISSIONS];
+  if (role === "administrator") {
+    return [
+      "manageStudents",
+      "manageMarketplaceListings",
+      "manageOpportunities",
+      "manageCampusInformation",
+      "manageSafetyReports",
+      "manageSafetyAlerts",
+      "managePlatformAnnouncements"
+    ];
+  }
+  return ["moderateCommunities", "manageSafetyReports"];
+}
+
+function formatAdminTimestamp(value: unknown): string {
+  if (value instanceof Timestamp) return value.toDate().toLocaleString();
+  if (value instanceof Date) return value.toLocaleString();
+  return "Unknown time";
+}
+
+function showAdminManagement(): void {
+  if (!currentIsPlatformOwner) {
+    showApp();
+    return;
+  }
+
+  const permissionOptions = ADMIN_PERMISSIONS.map((permission) => `
+    <label class="flex items-center gap-2 rounded-lg bg-white/5 px-3 py-2 text-sm">
+      <input type="checkbox" name="adminPermission" value="${permission}">
+      <span>${ADMIN_PERMISSION_LABELS[permission]}</span>
+    </label>
+  `).join("");
+
+  app.innerHTML = `
+    <div class="min-h-screen bg-gradient-to-br from-gray-950 via-purple-950/30 to-gray-950 text-white/90 px-5 pt-5 pb-10">
+      <div class="max-w-3xl mx-auto">
+        <div class="flex items-center gap-3 mb-6">
+          <button id="adminManagementBack" class="rounded-xl bg-white/5 px-3 py-2">⬅</button>
+          <div>
+            <h1 class="text-xl font-bold">Platform Administration</h1>
+            <p class="text-xs text-white/50">Platform Owner controls administrator access and permissions.</p>
+          </div>
+        </div>
+        <form id="adminAssignmentForm" class="mb-8 rounded-2xl border border-white/10 bg-white/5 p-5">
+          <h2 class="mb-4 text-lg font-semibold">Appoint or update administrator</h2>
+          <label class="mb-3 block text-sm">Firebase Auth UID
+            <input id="adminTargetUid" required maxlength="128" autocomplete="off" class="mt-1 w-full rounded-lg bg-gray-950 p-3 text-white" placeholder="User UID">
+          </label>
+          <div class="grid gap-3 sm:grid-cols-2">
+            <label class="text-sm">Role
+              <select id="adminRole" class="mt-1 w-full rounded-lg bg-gray-950 p-3 text-white">
+                <option value="superAdmin">Super Admin</option>
+                <option value="administrator">Administrator</option>
+                <option value="moderator">Moderator</option>
+              </select>
+            </label>
+            <label class="text-sm">Status
+              <select id="adminStatus" class="mt-1 w-full rounded-lg bg-gray-950 p-3 text-white">
+                <option value="active">Active</option>
+                <option value="suspended">Suspended</option>
+                <option value="revoked">Revoked</option>
+              </select>
+            </label>
+          </div>
+          <fieldset class="mt-4">
+            <legend class="mb-2 text-sm font-semibold">Explicit permissions</legend>
+            <div class="grid gap-2 sm:grid-cols-2">${permissionOptions}</div>
+          </fieldset>
+          <p class="mt-3 text-xs text-white/50">Roles are labels and presets. Only the checked permissions grant administrative access. Administrator management remains Platform Owner-only.</p>
+          <div class="mt-4 flex gap-2">
+            <button type="submit" class="rounded-lg bg-purple-600 px-4 py-2 font-semibold">Save assignment</button>
+            <button id="adminAssignmentClear" type="button" class="rounded-lg bg-white/10 px-4 py-2">Clear form</button>
+          </div>
+          <p id="adminManagementFeedback" class="mt-3 text-sm" role="status" aria-live="polite"></p>
+        </form>
+        <section class="mb-8">
+          <h2 class="mb-3 text-lg font-semibold">Administrator assignments</h2>
+          <div id="adminAssignmentsList" class="grid gap-3"></div>
+        </section>
+        <section>
+          <h2 class="mb-3 text-lg font-semibold">Administrative activity (latest 50)</h2>
+          <div id="adminAuditList" class="grid gap-3"></div>
+        </section>
+      </div>
+    </div>
+  `;
+
+  document.getElementById("adminManagementBack")?.addEventListener("click", showApp);
+  document.getElementById("adminRole")?.addEventListener("change", () => {
+    const roleInput = document.getElementById("adminRole") as HTMLSelectElement;
+    if (isAdminRole(roleInput.value)) {
+      setAdminPermissionCheckboxes(defaultPermissionsForRole(roleInput.value));
+    }
+  });
+  document.getElementById("adminAssignmentClear")?.addEventListener("click", clearAdminAssignmentForm);
+  document.getElementById("adminAssignmentForm")?.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const uidInput = document.getElementById("adminTargetUid") as HTMLInputElement;
+    const roleInput = document.getElementById("adminRole") as HTMLSelectElement;
+    const statusInput = document.getElementById("adminStatus") as HTMLSelectElement;
+    const feedback = document.getElementById("adminManagementFeedback");
+    const targetUid = uidInput.value.trim();
+    if (!targetUid || targetUid.length > 128 || targetUid.includes("/")) {
+      if (feedback) feedback.textContent = "Enter a valid Firebase Auth UID.";
+      return;
+    }
+    if (!isAdminRole(roleInput.value) || !isAdminAssignmentStatus(statusInput.value)) {
+      if (feedback) feedback.textContent = "Choose a supported role and status.";
+      return;
+    }
+
+    try {
+      await saveAdminAssignment(
+        targetUid,
+        roleInput.value,
+        getAdminPermissionCheckboxes(),
+        statusInput.value
+      );
+      if (feedback) feedback.textContent = "Administrator assignment saved.";
+      clearAdminAssignmentForm();
+      await refreshAdminManagementLists();
+    } catch (error) {
+      console.error("Could not save administrator assignment:", error);
+      if (feedback) feedback.textContent = `Could not save assignment: ${authErrorMessage(error)}`;
+    }
+  });
+  document.getElementById("adminAssignmentsList")?.addEventListener("click", async (event) => {
+    const target = event.target;
+    if (!(target instanceof HTMLElement)) return;
+    const button = target.closest<HTMLButtonElement>("button[data-admin-action]");
+    if (!button) return;
+    const uid = button.dataset.uid;
+    const action = button.dataset.adminAction;
+    if (!uid) return;
+
+    if (action === "edit") {
+      try {
+        const snapshot = await getDoc(doc(db, "adminAssignments", uid));
+        if (!snapshot.exists()) return;
+        const assignment = snapshot.data();
+        (document.getElementById("adminTargetUid") as HTMLInputElement).value = uid;
+        (document.getElementById("adminRole") as HTMLSelectElement).value =
+          isAdminRole(assignment.role) ? assignment.role : "administrator";
+        (document.getElementById("adminStatus") as HTMLSelectElement).value =
+          isAdminAssignmentStatus(assignment.status) ? assignment.status : "active";
+        setAdminPermissionCheckboxes(normalizeAdminPermissions(assignment.permissions));
+        document.getElementById("adminManagementFeedback")!.textContent =
+          "Edit the assignment, then save. Status changes are audited.";
+      } catch (error) {
+        console.error("Could not load administrator assignment:", error);
+        document.getElementById("adminManagementFeedback")!.textContent =
+          `Could not load assignment: ${authErrorMessage(error)}`;
+      }
+      return;
+    }
+
+    if (action === "suspend" || action === "restore" || action === "revoke") {
+      const nextStatus: AdminAssignmentStatus =
+        action === "suspend" ? "suspended" : action === "revoke" ? "revoked" : "active";
+      if (action === "revoke" && !confirm(`Revoke administrator access for ${uid}?`)) return;
+      try {
+        const snapshot = await getDoc(doc(db, "adminAssignments", uid));
+        if (!snapshot.exists()) return;
+        const assignment = snapshot.data();
+        if (!isAdminRole(assignment.role)) throw new Error("The stored administrator role is invalid.");
+        await saveAdminAssignment(
+          uid,
+          assignment.role,
+          normalizeAdminPermissions(assignment.permissions),
+          nextStatus
+        );
+        await refreshAdminManagementLists();
+      } catch (error) {
+        console.error("Could not change administrator status:", error);
+        document.getElementById("adminManagementFeedback")!.textContent =
+          `Could not change status: ${authErrorMessage(error)}`;
+      }
+    }
+  });
+  setAdminPermissionCheckboxes(defaultPermissionsForRole("superAdmin"));
+  void refreshAdminManagementLists();
+}
+
+function setAdminPermissionCheckboxes(permissions: AdminPermission[]): void {
+  document.querySelectorAll<HTMLInputElement>('input[name="adminPermission"]').forEach((input) => {
+    const permission = ADMIN_PERMISSIONS.find((candidate) => candidate === input.value);
+    input.checked = permission ? permissions.includes(permission) : false;
+  });
+}
+
+function getAdminPermissionCheckboxes(): AdminPermission[] {
+  return Array.from(
+    document.querySelectorAll<HTMLInputElement>('input[name="adminPermission"]:checked')
+  ).flatMap((input) => {
+    const permission = ADMIN_PERMISSIONS.find((candidate) => candidate === input.value);
+    return permission ? [permission] : [];
+  });
+}
+
+function clearAdminAssignmentForm(): void {
+  (document.getElementById("adminAssignmentForm") as HTMLFormElement)?.reset();
+  setAdminPermissionCheckboxes(defaultPermissionsForRole("superAdmin"));
+}
+
+async function saveAdminAssignment(
+  targetUid: string,
+  role: AdminRole,
+  permissions: AdminPermission[],
+  status: AdminAssignmentStatus
+): Promise<void> {
+  if (!currentIsPlatformOwner || !currentUser) {
+    throw new Error("Only the Platform Owner can manage administrator assignments.");
+  }
+  if (targetUid === PLATFORM_OWNER_UID) {
+    throw new Error("The Platform Owner cannot be modified as a delegated administrator.");
+  }
+  if (!isAdminRole(role)) throw new Error("Choose a supported administrator role.");
+  if (!isAdminAssignmentStatus(status)) throw new Error("Choose a supported assignment status.");
+
+  const uniquePermissions = normalizeAdminPermissions(permissions);
+  const userProfile = await getDoc(doc(db, "users", targetUid));
+  if (!userProfile.exists() || userProfile.data().uid !== targetUid) {
+    throw new Error("The target UID must belong to an existing Campus Connect account.");
+  }
+
+  const assignmentRef = doc(db, "adminAssignments", targetUid);
+  const existingSnapshot = await getDoc(assignmentRef);
+  const existing = existingSnapshot.exists() ? existingSnapshot.data() : undefined;
+  if (existing && (!isAdminRole(existing.role) || !isAdminAssignmentStatus(existing.status))) {
+    throw new Error("The stored administrator assignment is invalid.");
+  }
+  if (!existing && status !== "active") {
+    throw new Error("A new administrator must first be appointed with active status.");
+  }
+  if (existing) {
+    const existingPermissions = normalizeAdminPermissions(existing.permissions);
+    const samePermissions =
+      existingPermissions.length === uniquePermissions.length &&
+      existingPermissions.every((permission) => uniquePermissions.includes(permission));
+    if (
+      existing.role === role &&
+      samePermissions &&
+      existing.status === status
+    ) {
+      throw new Error("The assignment has no changes to save.");
+    }
+  }
+
+  const action = !existing
+    ? "appointed"
+    : status === "revoked" && existing.status !== "revoked"
+      ? "revoked"
+      : existing.status !== status
+        ? status === "suspended" ? "suspended" : "restored"
+        : existing.role !== role ? "role_changed" : "permissions_changed";
+  const auditRef = doc(collection(db, "adminAuditLogs"));
+  const batch = writeBatch(db);
+  batch.set(assignmentRef, {
+    uid: targetUid,
+    role,
+    permissions: uniquePermissions,
+    status,
+    createdAt: existing?.createdAt ?? serverTimestamp(),
+    updatedAt: serverTimestamp(),
+    lastAuditId: auditRef.id
+  });
+  batch.set(auditRef, {
+    actorUid: currentUser.uid,
+    targetUid,
+    action,
+    role,
+    permissions: uniquePermissions,
+    status,
+    previousRole: existing?.role ?? null,
+    previousPermissions: normalizeAdminPermissions(existing?.permissions),
+    previousStatus: existing?.status ?? null,
+    createdAt: serverTimestamp()
+  });
+  await batch.commit();
+}
+
+async function refreshAdminManagementLists(): Promise<void> {
+  const assignmentsList = document.getElementById("adminAssignmentsList");
+  const auditList = document.getElementById("adminAuditList");
+  if (!assignmentsList || !auditList) return;
+
+  assignmentsList.innerHTML = '<p class="text-sm text-white/50">Loading assignments...</p>';
+  auditList.innerHTML = '<p class="text-sm text-white/50">Loading activity...</p>';
+  try {
+    const [assignmentSnapshot, auditSnapshot] = await Promise.all([
+      getDocs(collection(db, "adminAssignments")),
+      getDocs(query(collection(db, "adminAuditLogs"), orderBy("createdAt", "desc"), limit(50)))
+    ]);
+
+    const ownerCard = `
+      <article class="rounded-2xl border border-purple-400/30 bg-purple-900/20 p-4">
+        <p class="font-semibold">${PLATFORM_OWNER_UID}</p>
+        <p class="text-sm text-white/70">Platform Owner · Permanent</p>
+        <p class="mt-1 text-xs text-white/50">Owner identity is enforced by Firestore Rules and cannot be changed here.</p>
+        <ul class="mt-3 flex flex-wrap gap-2">
+          ${ADMIN_PERMISSIONS.map((permission) => `<li class="rounded-full bg-purple-900/50 px-2 py-1 text-xs">${escapeHtml(ADMIN_PERMISSION_LABELS[permission])}</li>`).join("")}
+        </ul>
+      </article>
+    `;
+    assignmentsList.innerHTML = ownerCard + (assignmentSnapshot.empty
+      ? '<p class="text-sm text-white/50">No delegated administrators appointed.</p>'
+      : assignmentSnapshot.docs.map((snapshot) => {
+        const assignment = snapshot.data();
+        const role = isAdminRole(assignment.role) ? ADMIN_ROLE_LABELS[assignment.role] : "Unknown role";
+        const status = assignment.status === "active" || assignment.status === "suspended" ||
+          assignment.status === "revoked" ? assignment.status : "invalid";
+        const permissions = normalizeAdminPermissions(assignment.permissions);
+        const action = status === "active" ? "suspend" : "restore";
+        const actionLabel = status === "active" ? "Suspend" : "Restore";
+        return `
+          <article class="rounded-2xl border border-white/10 bg-white/5 p-4">
+            <div class="flex flex-wrap items-start justify-between gap-3">
+              <div>
+                <p class="font-semibold">${escapeHtml(snapshot.id)}</p>
+                <p class="text-sm text-white/70">${escapeHtml(role)} · ${escapeHtml(status)}</p>
+                <p class="mt-1 text-xs text-white/50">Updated ${escapeHtml(formatAdminTimestamp(assignment.updatedAt))}</p>
+              </div>
+              <div class="flex gap-2">
+                <button data-admin-action="edit" data-uid="${escapeHtml(snapshot.id)}" class="rounded-lg bg-white/10 px-3 py-1.5 text-sm">Edit</button>
+                ${status === "revoked" || status === "invalid" ? "" : `<button data-admin-action="${action}" data-uid="${escapeHtml(snapshot.id)}" class="rounded-lg bg-white/10 px-3 py-1.5 text-sm">${actionLabel}</button>`}
+                ${status === "revoked" ? "" : `<button data-admin-action="revoke" data-uid="${escapeHtml(snapshot.id)}" class="rounded-lg bg-rose-700/80 px-3 py-1.5 text-sm">Revoke</button>`}
+              </div>
+            </div>
+            <ul class="mt-3 flex flex-wrap gap-2">
+              ${permissions.length
+                ? permissions.map((permission) => `<li class="rounded-full bg-purple-900/50 px-2 py-1 text-xs">${escapeHtml(ADMIN_PERMISSION_LABELS[permission])}</li>`).join("")
+                : '<li class="text-xs text-white/50">No permissions assigned</li>'}
+            </ul>
+          </article>
+        `;
+      }).join(""));
+
+    auditList.innerHTML = auditSnapshot.empty
+      ? '<p class="text-sm text-white/50">No administrative activity recorded.</p>'
+      : auditSnapshot.docs.map((snapshot) => {
+        const record = snapshot.data();
+        const role = isAdminRole(record.role) ? ADMIN_ROLE_LABELS[record.role] : "Unknown role";
+        const previousRole = isAdminRole(record.previousRole)
+          ? ADMIN_ROLE_LABELS[record.previousRole]
+          : null;
+        const previousPermissions = normalizeAdminPermissions(record.previousPermissions);
+        const nextPermissions = normalizeAdminPermissions(record.permissions);
+        const previousPermissionLabels = previousPermissions.map(
+          (permission) => ADMIN_PERMISSION_LABELS[permission]
+        );
+        const nextPermissionLabels = nextPermissions.map(
+          (permission) => ADMIN_PERMISSION_LABELS[permission]
+        );
+        const action = typeof record.action === "string"
+          ? record.action.replace(/([A-Z])/g, " $1").replace(/_/g, " ")
+          : "Unknown action";
+        const changes = record.action === "appointed"
+          ? "New administrator assignment"
+          : [
+              previousRole && previousRole !== role ? `Role: ${previousRole} → ${role}` : "",
+              record.previousStatus !== record.status
+                ? `Status: ${String(record.previousStatus ?? "none")} → ${String(record.status)}`
+                : "",
+              previousPermissionLabels.join(", ") !== nextPermissionLabels.join(", ")
+                ? `Permissions: ${previousPermissionLabels.join(", ") || "none"} → ${nextPermissionLabels.join(", ") || "none"}`
+                : ""
+            ].filter(Boolean).join(" · ");
+        return `
+          <article class="rounded-xl border border-white/10 bg-white/5 p-3 text-sm">
+            <p class="font-semibold">${escapeHtml(action)} · ${escapeHtml(String(record.targetUid ?? "Unknown UID"))}</p>
+            <p class="text-xs text-white/60">${escapeHtml(role)} · ${escapeHtml(String(record.status ?? "unknown"))} · ${escapeHtml(formatAdminTimestamp(record.createdAt))}</p>
+            <p class="mt-1 text-xs text-white/50">${escapeHtml(changes)}</p>
+          </article>
+        `;
+      }).join("");
+  } catch (error) {
+    console.error("Could not load administrator management data:", error);
+    const message = escapeHtml(authErrorMessage(error));
+    assignmentsList.innerHTML = `<p class="text-sm text-rose-300">Could not load assignments: ${message}</p>`;
+    auditList.innerHTML = `<p class="text-sm text-rose-300">Could not load audit history: ${message}</p>`;
+  }
 }
 
 function initBuzzFab() {
@@ -1425,14 +1965,19 @@ function initBuzzFab() {
   document.getElementById("buzzPost")?.addEventListener("click", () => {
     menu?.classList.add("hidden");
     menu?.classList.remove("flex");
-    if (!isAdmin()) return alert("Only admins can post announcements");
+    if (!hasPermission("managePlatformAnnouncements")) {
+      return alert("You do not have permission to post announcements");
+    }
     openAnnouncements();
   });
 
   document.getElementById("buzzHostel")?.addEventListener("click", () => {
     menu?.classList.add("hidden");
     menu?.classList.remove("flex");
-    if (!isAdmin()) return alert("Only admins can add hostels");
+    if (!hasPermission("manageMarketplaceListings")) {
+      renderAccountStatus("Hostel listing changes are managed by administrators. Contact an administrator to request an update.");
+      return;
+    }
     showMapScreen();
   });
 
@@ -1506,6 +2051,14 @@ function bindLogout() {
 function showApp() {
   stopConnectionUiListeners();
   const admin = isAdmin();
+  const canManageStudents = hasPermission("manageStudents");
+  const roleBadge = currentRole === "platformOwner"
+    ? "PLATFORM OWNER"
+    : admin
+      ? currentRoleLabel()
+      : currentAdminAssignmentStatus === "suspended"
+        ? "ADMIN ACCESS SUSPENDED"
+        : "";
   const cardClass =
     "bg-white/5 backdrop-blur-xl border border-white/10 rounded-2xl hover:bg-white/10 hover:scale-[1.02] hover:border-purple-500/50 transition-all duration-300";
   const textGrad =
@@ -1558,12 +2111,12 @@ function showApp() {
 
       <p class="text-center text-white/60 mb-8 m-0">
         Welcome, <strong class="text-white">${currentUsername}</strong>
-        ${admin ? '<span class="inline-block ml-2 bg-gradient-to-r from-purple-600 to-rose-600 px-3 py-1 rounded-full text-xs font-bold text-white">ADMIN</span>' : ""}
+        ${roleBadge ? `<span class="inline-block ml-2 bg-gradient-to-r from-purple-600 to-rose-600 px-3 py-1 rounded-full text-xs font-bold text-white">${roleBadge}</span>` : ""}
       </p>
 
       <section class="grid grid-cols-2 sm:grid-cols-4 gap-4 mb-10">
         ${
-          admin
+          canManageStudents
             ? `<button id="statPrimary" class="${cardClass} p-5 text-center cursor-pointer">
                 <span class="block text-[0.65rem] uppercase tracking-wider text-white/45 mb-1">Students</span>
                 <span class="block ${statNum}" data-stat="users">0</span>
@@ -1625,6 +2178,12 @@ function showApp() {
           <span class="text-3xl">👤</span>
           <span class="text-sm font-semibold">My Profile</span>
         </button>
+        ${currentIsPlatformOwner ? `
+        <button id="adminManagementModule" class="${cardClass} flex flex-col items-center justify-center gap-2 p-7 cursor-pointer border-none text-inherit font-[inherit]">
+          <span class="text-3xl">🛡️</span>
+          <span class="text-sm font-semibold">Administration</span>
+        </button>
+        ` : ""}
         <button id="logout" class="${cardClass} flex flex-col items-center justify-center gap-2 p-7 cursor-pointer border-none font-[inherit] bg-gradient-to-r from-purple-600 via-pink-600 to-rose-600 shadow-lg shadow-purple-500/40 shadow-rose-500/30 text-white hover:scale-105">
           <span class="text-3xl">🚪</span>
           <span class="text-sm font-semibold">Logout</span>
@@ -1647,7 +2206,7 @@ function showApp() {
     <div class="fixed bottom-24 right-5 z-50 flex flex-col items-end gap-3">
       <div id="buzzMenu" class="hidden flex-col gap-2">
         <button id="buzzPost" class="${cardClass} px-4 py-2.5 border-none cursor-pointer text-sm font-semibold text-white whitespace-nowrap font-[inherit]">📝 Post</button>
-        <button id="buzzHostel" class="${cardClass} px-4 py-2.5 border-none cursor-pointer text-sm font-semibold text-white whitespace-nowrap font-[inherit]">🏠 Add Hostel</button>
+        <button id="buzzHostel" class="${cardClass} px-4 py-2.5 border-none cursor-pointer text-sm font-semibold text-white whitespace-nowrap font-[inherit]">${hasPermission("manageMarketplaceListings") ? "🏠 Manage Hostels" : "🏠 Contact Admin"}</button>
         <button id="buzzReport" class="${cardClass} px-4 py-2.5 border-none cursor-pointer text-sm font-semibold text-white whitespace-nowrap font-[inherit]">🚩 Report</button>
       </div>
       <button id="buzzFab" class="px-5 py-3.5 border-none rounded-full cursor-pointer font-bold text-sm text-white bg-gradient-to-r from-purple-600 via-pink-600 to-rose-600 shadow-lg shadow-purple-500/40 shadow-rose-500/30 hover:scale-105 transition-all duration-300 animate-cape-wave m-0">
@@ -1660,9 +2219,10 @@ function showApp() {
 
   bindLogout();
   document.getElementById("statPrimary")?.addEventListener("click", () => {
-    if (isAdmin()) showAdminStudents();
+    if (canManageStudents) showAdminStudents();
     else showProfile();
   });
+  document.getElementById("adminManagementModule")?.addEventListener("click", showAdminManagement);
   document.getElementById("profileModule")?.addEventListener("click", showProfile);
   document.getElementById("chatModule")?.addEventListener("click", openChatModule);
   document.getElementById("mapModule")?.addEventListener("click", showMapScreen);
@@ -1988,6 +2548,7 @@ function loadMessages(chatId: string) {
 }
 
 function openAnnouncements() {
+  const canManageAnnouncements = hasPermission("managePlatformAnnouncements");
   app.innerHTML = `
   <div class="ann-container">
 
@@ -1996,7 +2557,7 @@ function openAnnouncements() {
       <button id="backBtn">⬅</button>
     </div>
 
-    ${currentRole === "admin" ? `
+    ${canManageAnnouncements ? `
 <div class="ann-create">
   <input id="title" placeholder="Title" />
   <textarea id="message" placeholder="Message"></textarea>
@@ -2017,10 +2578,7 @@ function openAnnouncements() {
 
   document.getElementById("backBtn")?.addEventListener("click", showApp);
 
-if (currentRole === "admin") {
-   // show delete button
-}
-  if (currentRole === "admin") {
+  if (canManageAnnouncements) {
   document.getElementById("postBtn")
     ?.addEventListener("click", postAnnouncement);
 }
@@ -2028,6 +2586,10 @@ if (currentRole === "admin") {
 }
 
 async function postAnnouncement() {
+  if (!hasPermission("managePlatformAnnouncements")) {
+    alert("You do not have permission to post announcements");
+    return;
+  }
   const titleInput = document.getElementById("title") as HTMLInputElement;
   const messageInput = document.getElementById("message") as HTMLTextAreaElement;
   const typeInput = document.getElementById("type") as HTMLSelectElement;
@@ -2061,6 +2623,7 @@ async function postAnnouncement() {
   }
 }
 function loadAnnouncements() {
+  const canManageAnnouncements = hasPermission("managePlatformAnnouncements");
   const q = query(
     collection(db, "announcements"),
     orderBy("createdAt", "desc")
@@ -2095,7 +2658,7 @@ function loadAnnouncements() {
         </div>
 
         ${
-          currentRole === "admin"
+          canManageAnnouncements
             ? `
               <div class="ann-actions">
                 <button class="pin-btn">
@@ -2154,55 +2717,14 @@ function showMapScreen() {
   `;
 
   document.getElementById("backBtn")?.addEventListener("click", showApp);
- setupHostelForm(); // ✅ ADD THIS
+  setupHostelForm();
   setTimeout(() => initMap(), 100);
-  
-  document.getElementById("saveHostelBtn")?.addEventListener("click", async () => {
-  const loc = (window as any).pendingHostelLocation;
-
-  if (!loc) {
-    alert("Click map first");
-    return;
-  }
-
-  const name = (document.getElementById("hostelName") as HTMLInputElement).value;
-  const rent = Number((document.getElementById("hostelRent") as HTMLInputElement).value);
-  const water = (document.getElementById("waterCheck") as HTMLInputElement).checked;
-  const wifi = (document.getElementById("wifiCheck") as HTMLInputElement).checked;
-
-  if (!name) return alert("Enter name");
-
-  const route = await getRouteDistance(
-    MASENO.lat,
-    MASENO.lng,
-    loc.lat,
-    loc.lng
-  );
-
-  await addDoc(collection(db, "hostels"), {
-    name,
-    rent,
-    water,
-    wifi,
-    ownerUid: currentStudentUid(),
-    lat: loc.lat,
-    lng: loc.lng,
-    distanceKm: route.distanceKm,
-    durationMin: route.durationMin
-  });
-
-  (document.getElementById("hostelForm") as HTMLElement).style.display = "none";
-
-  console.log("HOSTEL ADDED");
-});
-document.getElementById("cancelHostelBtn")?.addEventListener("click", () => {
-  (document.getElementById("hostelForm") as HTMLElement).style.display = "none";
-});
 }
 
 /* ========= EDIT ========= */
 
 (window as any).editHostel = async (id: string) => {
+  if (!hasPermission("manageMarketplaceListings")) return;
   const snap = await getDoc(doc(db, "hostels", id));
   if (!snap.exists()) return;
 
@@ -2217,11 +2739,13 @@ document.getElementById("cancelHostelBtn")?.addEventListener("click", () => {
 
   // fill form with existing data
   nameInput.value = data.name || "";
-  rentInput.value = data.rent || "";
+  rentInput.value = data.rent ?? "";
   waterCheck.checked = data.water || false;
   wifiCheck.checked = data.wifi || false;
 
   form.style.display = "block";
+  const heading = form.querySelector("h3");
+  if (heading) heading.textContent = "Update Hostel";
 
   // store edit state
   (window as any).editMode = true;
@@ -2230,6 +2754,10 @@ document.getElementById("cancelHostelBtn")?.addEventListener("click", () => {
 /* ========= DELETE ========= */
 
 (window as any).deleteHostel = async (id: string) => {
+  if (!hasPermission("manageMarketplaceListings")) {
+    alert("You do not have permission to manage marketplace listings");
+    return;
+  }
 
   if (!confirm("Delete this hostel?")) return;
 
@@ -2331,15 +2859,18 @@ async function initMap() {
   loadHostels(map);
 
 map.on("click", (e: any) => {
-  if (!isAdmin()) {
-    alert("Only admin can add hostels");
-    return;
-  }
+  if (!hasPermission("manageMarketplaceListings")) return;
 
   (window as any).pendingHostelLocation = e.latlng;
 
   const form = document.getElementById("hostelForm") as HTMLElement;
   form.style.display = "block";
+  const heading = form.querySelector("h3");
+  if (heading) heading.textContent = "Add Hostel";
+  (document.getElementById("hostelName") as HTMLInputElement).value = "";
+  (document.getElementById("hostelRent") as HTMLInputElement).value = "";
+  (document.getElementById("waterCheck") as HTMLInputElement).checked = false;
+  (document.getElementById("wifiCheck") as HTMLInputElement).checked = false;
 
   // reset edit mode
   (window as any).editMode = false;
@@ -2373,79 +2904,24 @@ function loadHostels(map: L.Map) {
   📍 Distance: ${h.distanceKm ? h.distanceKm.toFixed(2) + " km" : "N/A"}<br>
   ⏱ Time: ${h.durationMin ? Math.round(h.durationMin) + " min walk" : "N/A"}<br><br>
 
-  <button id="edit-${id}">✏ Edit</button>
-  <button id="del-${id}">🗑 Delete</button>
+  ${hasPermission("manageMarketplaceListings") ? `
+    <button id="edit-${id}">✏ Edit</button>
+    <button id="del-${id}">🗑 Delete</button>
+  ` : ""}
 `);
 marker.on("popupopen", () => {
-  
   const delBtn = document.getElementById(`del-${id}`);
-const editBtn = document.getElementById(`edit-${id}`);
+  const editBtn = document.getElementById(`edit-${id}`);
 
-editBtn?.addEventListener("click", () => {
-  console.log("edit clicked");
-});
-  
+  editBtn?.addEventListener("click", () => {
+    void (window as any).editHostel(id);
+  });
 
   delBtn?.addEventListener("click", async () => {
-  if (!isAdmin()) {
-    alert("Only admin can delete hostels");
-    return;
-  }
-
-  if (!confirm("Delete hostel?")) return;
-
-  await deleteDoc(doc(db, "hostels", id));
-});
-document.getElementById("saveHostelBtn")?.addEventListener("click", async () => {
-  const loc = (window as any).pendingHostelLocation;
-
-  const name = (document.getElementById("hostelName") as HTMLInputElement).value;
-  const rent = Number((document.getElementById("hostelRent") as HTMLInputElement).value);
-  const water = (document.getElementById("waterCheck") as HTMLInputElement).checked;
-  const wifi = (document.getElementById("wifiCheck") as HTMLInputElement).checked;
-
-  const isEdit = (window as any).editMode;
-  const editId = (window as any).editId;
-
-  if (isEdit && editId) {
-    // EDIT MODE
-    await updateDoc(doc(db, "hostels", editId), {
-      name,
-      rent,
-      water,
-      wifi
-    });
-
-    (window as any).editMode = false;
-    (window as any).editId = null;
-
-    alert("Hostel updated!");
-  } else {
-    // CREATE MODE (your existing logic stays untouched)
-    const route = await getRouteDistance(
-      MASENO.lat,
-      MASENO.lng,
-      loc.lat,
-      loc.lng
-    );
-
-    await addDoc(collection(db, "hostels"), {
-      name,
-      rent,
-      water,
-      wifi,
-      ownerUid: currentStudentUid(),
-      lat: loc.lat,
-      lng: loc.lng,
-      distanceKm: route.distanceKm,
-      durationMin: route.durationMin
-    });
-
-    alert("Hostel added!");
-  }
-
-  (document.getElementById("hostelForm") as HTMLElement).style.display = "none";
-});
+    if (!hasPermission("manageMarketplaceListings")) return;
+    if (!confirm("Delete hostel?")) return;
+    await deleteDoc(doc(db, "hostels", id));
+  });
 });
     });
 
@@ -2456,63 +2932,58 @@ function setupHostelForm() {
   const saveBtn = document.getElementById("saveHostelBtn");
 
   saveBtn?.addEventListener("click", async () => {
-    const loc = (window as any).pendingHostelLocation;
-
-    if (!loc) {
-      alert("Click map first");
+    if (!hasPermission("manageMarketplaceListings")) {
       return;
     }
-
+    const loc = (window as any).pendingHostelLocation;
     const name = (document.getElementById("hostelName") as HTMLInputElement).value;
     const rent = Number((document.getElementById("hostelRent") as HTMLInputElement).value);
     const water = (document.getElementById("waterCheck") as HTMLInputElement).checked;
     const wifi = (document.getElementById("wifiCheck") as HTMLInputElement).checked;
 
-    if (!name) return alert("Enter name");
+    if (!name.trim()) return alert("Enter name");
 
     const isEdit = (window as any).editMode;
     const editId = (window as any).editId;
+    if (!isEdit && !loc) return alert("Click the map to choose a hostel location.");
 
-    if (isEdit && editId) {
-      await updateDoc(doc(db, "hostels", editId), {
-        name,
-        rent,
-        water,
-        wifi
-      });
+    try {
+      if (isEdit && editId) {
+        await updateDoc(doc(db, "hostels", editId), { name, rent, water, wifi });
+        alert("Hostel updated.");
+      } else {
+        const route = await getRouteDistance(MASENO.lat, MASENO.lng, loc.lat, loc.lng);
+        await addDoc(collection(db, "hostels"), {
+          name: name.trim(),
+          rent,
+          water,
+          wifi,
+          ownerUid: currentStudentUid(),
+          lat: loc.lat,
+          lng: loc.lng,
+          distanceKm: route.distanceKm,
+          durationMin: route.durationMin
+        });
+        alert("Hostel added.");
+      }
 
       (window as any).editMode = false;
       (window as any).editId = null;
-
-      alert("Updated");
-    } else {
-      const route = await getRouteDistance(
-        MASENO.lat,
-        MASENO.lng,
-        loc.lat,
-        loc.lng
-      );
-
-      await addDoc(collection(db, "hostels"), {
-        name,
-        rent,
-        water,
-        wifi,
-        ownerUid: currentStudentUid(),
-        lat: loc.lat,
-        lng: loc.lng,
-        distanceKm: route.distanceKm,
-        durationMin: route.durationMin
-      });
-
-      alert("Added");
+      (document.getElementById("hostelForm") as HTMLElement).style.display = "none";
+      const heading = document.querySelector("#hostelForm h3");
+      if (heading) heading.textContent = "Add Hostel";
+    } catch (error) {
+      console.error("Could not save hostel:", error);
+      alert("The hostel could not be saved. Check your connection and permissions, then try again.");
     }
-
-    (document.getElementById("hostelForm") as HTMLElement).style.display = "none";
   });
 
   document.getElementById("cancelHostelBtn")?.addEventListener("click", () => {
     (document.getElementById("hostelForm") as HTMLElement).style.display = "none";
+    (window as any).editMode = false;
+    (window as any).editId = null;
+    const heading = document.querySelector("#hostelForm h3");
+    if (heading) heading.textContent = "Add Hostel";
   });
 }
 function showProfile() {
@@ -2634,7 +3105,7 @@ function showProfile() {
           <dl class="profile-details profile-account-details">
             <div><dt>Email</dt><dd>${escapeHtml(profile.email || "Not set")}</dd></div>
             <div><dt>Firebase UID</dt><dd class="profile-uid">${escapeHtml(profile.uid)}</dd></div>
-            <div><dt>Role</dt><dd>${escapeHtml(profile.role)}</dd></div>
+            <div><dt>Role</dt><dd>${escapeHtml(currentRoleLabel())}</dd></div>
             <div><dt>Email verification</dt><dd>${currentUser?.emailVerified ? "Verified" : "Not verified"}</dd></div>
             <div><dt>University student verification</dt><dd>${escapeHtml(profile.verificationStatus)}</dd></div>
           </dl>

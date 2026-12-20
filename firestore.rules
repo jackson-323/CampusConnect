@@ -5,16 +5,173 @@ service cloud.firestore {
       return request.auth != null;
     }
 
-    function isAdmin() {
-      return signedIn() && request.auth.token.admin == true;
+    function isPlatformOwner() {
+      return signedIn() && request.auth.uid == 'ssNAKar9yFTD5i2YsyzN2MxqZJv1';
     }
 
-    function isNumeric(value) {
-      return value is int || value is float;
+    function adminAssignmentPath(userId) {
+      return /databases/$(database)/documents/adminAssignments/$(userId);
+    }
+
+    function adminAuditPath(auditId) {
+      return /databases/$(database)/documents/adminAuditLogs/$(auditId);
+    }
+
+    function validAdminRole(role) {
+      return role in ['superAdmin', 'administrator', 'moderator'];
+    }
+
+    function validAdminPermissions(permissions) {
+      return permissions is list
+        && permissions.size() <= 8
+        && permissions.hasOnly([
+          'manageStudents',
+          'moderateCommunities',
+          'manageMarketplaceListings',
+          'manageOpportunities',
+          'manageCampusInformation',
+          'manageSafetyReports',
+          'manageSafetyAlerts',
+          'managePlatformAnnouncements'
+        ]);
+    }
+
+    function hasPermission(permission) {
+      return isPlatformOwner()
+        || (signedIn()
+          && exists(adminAssignmentPath(request.auth.uid))
+          && get(adminAssignmentPath(request.auth.uid)).data.uid == request.auth.uid
+          && get(adminAssignmentPath(request.auth.uid)).data.status == 'active'
+          && get(adminAssignmentPath(request.auth.uid)).data.permissions is list
+          && permission in get(adminAssignmentPath(request.auth.uid)).data.permissions);
     }
 
     function uidProfilePath(userId) {
       return /databases/$(database)/documents/users/$(userId);
+    }
+
+    function validAdminAssignment(userId, data) {
+      return data.keys().hasOnly([
+          'uid',
+          'role',
+          'permissions',
+          'status',
+          'createdAt',
+          'updatedAt',
+          'lastAuditId'
+        ])
+        && data.keys().hasAll([
+          'uid',
+          'role',
+          'permissions',
+          'status',
+          'createdAt',
+          'updatedAt',
+          'lastAuditId'
+        ])
+        && data.uid == userId
+        && userId != 'ssNAKar9yFTD5i2YsyzN2MxqZJv1'
+        && exists(uidProfilePath(userId))
+        && get(uidProfilePath(userId)).data.uid == userId
+        && validAdminRole(data.role)
+        && validAdminPermissions(data.permissions)
+        && data.status in ['active', 'suspended', 'revoked']
+        && data.createdAt is timestamp
+        && data.updatedAt == request.time
+        && data.lastAuditId is string
+        && data.lastAuditId.size() > 0
+        && data.lastAuditId.size() <= 128;
+    }
+
+    function validAssignmentAudit(auditId, userId, action, assignment) {
+      return existsAfter(adminAuditPath(auditId))
+        && getAfter(adminAuditPath(auditId)).data.actorUid == request.auth.uid
+        && getAfter(adminAuditPath(auditId)).data.targetUid == userId
+        && getAfter(adminAuditPath(auditId)).data.action == action
+        && getAfter(adminAuditPath(auditId)).data.role == assignment.role
+        && getAfter(adminAuditPath(auditId)).data.permissions == assignment.permissions
+        && getAfter(adminAuditPath(auditId)).data.status == assignment.status
+        && getAfter(adminAuditPath(auditId)).data.createdAt == request.time;
+    }
+
+    function assignmentUpdateAction(oldAssignment, newAssignment) {
+      return newAssignment.status == 'revoked'
+          && oldAssignment.status != 'revoked'
+        ? 'revoked'
+        : oldAssignment.status != newAssignment.status
+          ? (newAssignment.status == 'suspended' ? 'suspended' : 'restored')
+          : oldAssignment.role != newAssignment.role
+            ? 'role_changed'
+            : 'permissions_changed';
+    }
+
+    function validAdminAudit(auditId, data) {
+      let assignment = getAfter(adminAssignmentPath(data.targetUid)).data;
+      return data.keys().hasOnly([
+          'actorUid',
+          'targetUid',
+          'action',
+          'role',
+          'permissions',
+          'status',
+          'previousRole',
+          'previousPermissions',
+          'previousStatus',
+          'createdAt'
+        ])
+        && data.keys().hasAll([
+          'actorUid',
+          'targetUid',
+          'action',
+          'role',
+          'permissions',
+          'status',
+          'previousRole',
+          'previousPermissions',
+          'previousStatus',
+          'createdAt'
+        ])
+        && data.actorUid == request.auth.uid
+        && data.targetUid is string
+        && data.targetUid != 'ssNAKar9yFTD5i2YsyzN2MxqZJv1'
+        && data.action in [
+          'appointed',
+          'role_changed',
+          'permissions_changed',
+          'suspended',
+          'restored',
+          'revoked'
+        ]
+        && validAdminRole(data.role)
+        && validAdminPermissions(data.permissions)
+        && data.status in ['active', 'suspended', 'revoked']
+        && (data.previousRole == null || validAdminRole(data.previousRole))
+        && validAdminPermissions(data.previousPermissions)
+        && (data.previousStatus == null
+          || data.previousStatus in ['active', 'suspended', 'revoked'])
+        && data.createdAt == request.time
+        && assignment.uid == data.targetUid
+        && assignment.lastAuditId == auditId
+        && assignment.role == data.role
+        && assignment.permissions == data.permissions
+        && assignment.status == data.status
+        && (
+          (data.action == 'appointed'
+            && !exists(adminAssignmentPath(data.targetUid))
+            && data.previousRole == null
+            && data.previousPermissions.size() == 0
+            && data.previousStatus == null)
+          || (data.action != 'appointed'
+            && exists(adminAssignmentPath(data.targetUid))
+            && get(adminAssignmentPath(data.targetUid)).data.role == data.previousRole
+            && get(adminAssignmentPath(data.targetUid)).data.permissions
+              == data.previousPermissions
+            && get(adminAssignmentPath(data.targetUid)).data.status == data.previousStatus)
+        );
+    }
+
+    function isNumeric(value) {
+      return value is int || value is float;
     }
 
     function legacyProfilePath(emailId) {
@@ -528,14 +685,56 @@ service cloud.firestore {
     }
 
     match /users/{userId} {
-      allow get: if isAdmin() || ownsUidProfile(userId) || ownsLegacyProfile(userId);
-      allow list: if isAdmin();
+      allow get: if hasPermission('manageStudents')
+        || ownsUidProfile(userId)
+        || ownsLegacyProfile(userId);
+      allow list: if hasPermission('manageStudents');
       allow create: if signedIn()
         && (userId == request.auth.uid || userId == request.auth.token.email)
         && validProfile(userId);
       allow update: if (ownsUidProfile(userId) || ownsLegacyProfile(userId))
         && validProfileUpdate(userId);
       allow delete: if false;
+    }
+
+    match /adminAssignments/{userId} {
+      allow get: if isPlatformOwner() || (signedIn() && request.auth.uid == userId);
+      allow list: if isPlatformOwner();
+      allow create: if isPlatformOwner()
+        && validAdminAssignment(userId, request.resource.data)
+        && request.resource.data.status == 'active'
+        && request.resource.data.lastAuditId is string
+        && validAssignmentAudit(
+          request.resource.data.lastAuditId,
+          userId,
+          'appointed',
+          request.resource.data
+        );
+      allow update: if isPlatformOwner()
+        && validAdminAssignment(userId, request.resource.data)
+        && request.resource.data.uid == resource.data.uid
+        && request.resource.data.createdAt == resource.data.createdAt
+        && request.resource.data.lastAuditId != resource.data.lastAuditId
+        && (
+          request.resource.data.role != resource.data.role
+          || request.resource.data.permissions != resource.data.permissions
+          || request.resource.data.status != resource.data.status
+        )
+        && validAssignmentAudit(
+          request.resource.data.lastAuditId,
+          userId,
+          assignmentUpdateAction(resource.data, request.resource.data),
+          request.resource.data
+        );
+      allow delete: if false;
+    }
+
+    match /adminAuditLogs/{auditId} {
+      allow get, list: if isPlatformOwner();
+      allow create: if isPlatformOwner()
+        && !exists(adminAuditPath(auditId))
+        && validAdminAudit(auditId, request.resource.data);
+      allow update, delete: if false;
     }
 
     match /publicProfiles/{publicProfileId} {
@@ -620,15 +819,17 @@ service cloud.firestore {
     match /hostels/{hostelId} {
       allow get, list: if signedIn();
       allow create: if signedIn()
-        && (isAdmin() || request.resource.data.ownerUid == request.auth.uid)
+        && (hasPermission('manageMarketplaceListings')
+          || request.resource.data.ownerUid == request.auth.uid)
         && request.resource.data.ownerUid is string
         && validHostel(request.resource.data);
       allow update: if signedIn()
-        && (isAdmin() || resource.data.ownerUid == request.auth.uid)
+        && (hasPermission('manageMarketplaceListings')
+          || resource.data.ownerUid == request.auth.uid)
         && (
           ('ownerUid' in resource.data
             && request.resource.data.ownerUid == resource.data.ownerUid)
-          || (isAdmin()
+          || (hasPermission('manageMarketplaceListings')
             && !('ownerUid' in resource.data)
             && !('ownerUid' in request.resource.data))
         )
@@ -645,12 +846,13 @@ service cloud.firestore {
         ])
         && validHostel(request.resource.data);
       allow delete: if signedIn()
-        && (isAdmin() || resource.data.ownerUid == request.auth.uid);
+        && (hasPermission('manageMarketplaceListings')
+          || resource.data.ownerUid == request.auth.uid);
     }
 
     match /announcements/{announcementId} {
       allow get, list: if signedIn();
-      allow create: if isAdmin()
+      allow create: if hasPermission('managePlatformAnnouncements')
         && request.resource.data.keys().hasOnly([
           'title',
           'message',
@@ -678,10 +880,10 @@ service cloud.firestore {
         && request.resource.data.author.size() <= 100
         && request.resource.data.createdAt == request.time
         && request.resource.data.pinned == false;
-      allow update: if isAdmin()
+      allow update: if hasPermission('managePlatformAnnouncements')
         && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['pinned'])
         && request.resource.data.pinned is bool;
-      allow delete: if isAdmin();
+      allow delete: if hasPermission('managePlatformAnnouncements');
     }
 
     match /{document=**} {
