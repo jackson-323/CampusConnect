@@ -17,13 +17,13 @@ service cloud.firestore {
       return /databases/$(database)/documents/adminAuditLogs/$(auditId);
     }
 
-    function validAdminRole(role) {
-      return role in ['superAdmin', 'administrator', 'moderator'];
+    function validSuperAdminRole(role) {
+      return role == 'superAdmin';
     }
 
     function validAdminPermissions(permissions) {
       return permissions is list
-        && permissions.size() <= 8
+        && permissions.size() <= 7
         && permissions.hasOnly([
           'manageStudents',
           'moderateCommunities',
@@ -31,19 +31,74 @@ service cloud.firestore {
           'manageOpportunities',
           'manageCampusInformation',
           'manageSafetyReports',
-          'manageSafetyAlerts',
-          'managePlatformAnnouncements'
+          'manageSafetyAlerts'
         ]);
+    }
+
+    function activeAdminHasPermission(userId, permission) {
+      return exists(adminAssignmentPath(userId))
+        && activeAdminAssignmentHasPermission(userId, permission);
+    }
+
+    function activeAdminAssignmentHasPermission(userId, permission) {
+      let assignment = get(adminAssignmentPath(userId)).data;
+      return assignment.uid == userId
+        && assignment.role == 'superAdmin'
+        && assignment.status == 'active'
+        && assignment.permissions is list
+        && permission in assignment.permissions;
+    }
+
+    function delegatedAdminHasPermission(userId, permission) {
+      return signedIn()
+        && request.auth.uid == userId
+        && activeAdminHasPermission(userId, permission);
     }
 
     function hasPermission(permission) {
       return isPlatformOwner()
         || (signedIn()
-          && exists(adminAssignmentPath(request.auth.uid))
-          && get(adminAssignmentPath(request.auth.uid)).data.uid == request.auth.uid
-          && get(adminAssignmentPath(request.auth.uid)).data.status == 'active'
-          && get(adminAssignmentPath(request.auth.uid)).data.permissions is list
-          && permission in get(adminAssignmentPath(request.auth.uid)).data.permissions);
+          && delegatedAdminHasPermission(request.auth.uid, permission));
+    }
+
+    function hostelOwnerAssignmentPath(userId) {
+      return /databases/$(database)/documents/hostelOwnerAssignments/$(userId);
+    }
+
+    function isAuthorizedHostelOwner(userId) {
+      return isPlatformOwner()
+        || isActiveHostelOwner(userId)
+        || delegatedAdminHasPermission(userId, 'manageMarketplaceListings');
+    }
+
+    function isActiveHostelOwner(userId) {
+      return signedIn() && request.auth.uid == userId
+        && exists(hostelOwnerAssignmentPath(userId))
+        && activeHostelOwnerAssignment(userId);
+    }
+
+    function activeHostelOwnerAssignment(userId) {
+      let assignment = get(hostelOwnerAssignmentPath(userId)).data;
+      return assignment.uid == userId && assignment.status == 'active';
+    }
+
+    function hasMarketplaceManagementAuthority() {
+      return isPlatformOwner()
+        || (signedIn()
+          && delegatedAdminHasPermission(request.auth.uid, 'manageMarketplaceListings'));
+    }
+
+    function profileMatchesListingScope(userId, data) {
+      let profile = get(uidProfilePath(userId)).data;
+      return profile.uid == userId
+        && data.universityId == profile.universityId
+        && (profile.campusId == null
+          || data.campusId == null
+          || data.campusId == profile.campusId);
+    }
+
+    function listingWithinUserScope(userId, data) {
+      return isPlatformOwner() || profileMatchesListingScope(userId, data);
     }
 
     function uidProfilePath(userId) {
@@ -73,7 +128,7 @@ service cloud.firestore {
         && userId != 'ssNAKar9yFTD5i2YsyzN2MxqZJv1'
         && exists(uidProfilePath(userId))
         && get(uidProfilePath(userId)).data.uid == userId
-        && validAdminRole(data.role)
+        && validSuperAdminRole(data.role)
         && validAdminPermissions(data.permissions)
         && data.status in ['active', 'suspended', 'revoked']
         && data.createdAt is timestamp
@@ -142,11 +197,24 @@ service cloud.firestore {
           'restored',
           'revoked'
         ]
-        && validAdminRole(data.role)
+        && validSuperAdminRole(data.role)
         && validAdminPermissions(data.permissions)
         && data.status in ['active', 'suspended', 'revoked']
-        && (data.previousRole == null || validAdminRole(data.previousRole))
-        && validAdminPermissions(data.previousPermissions)
+        && (data.previousRole == null
+          || validSuperAdminRole(data.previousRole)
+          || data.previousRole in ['administrator', 'moderator'])
+        && data.previousPermissions is list
+        && data.previousPermissions.size() <= 8
+        && data.previousPermissions.hasOnly([
+          'manageStudents',
+          'moderateCommunities',
+          'manageMarketplaceListings',
+          'manageOpportunities',
+          'manageCampusInformation',
+          'manageSafetyReports',
+          'manageSafetyAlerts',
+          'managePlatformAnnouncements'
+        ])
         && (data.previousStatus == null
           || data.previousStatus in ['active', 'suspended', 'revoked'])
         && data.createdAt == request.time
@@ -684,6 +752,426 @@ service cloud.firestore {
         && (!('updatedAt' in data) || data.updatedAt is timestamp);
     }
 
+    function validAccommodationIdentity(listingId, data) {
+      let hostelId = data.hostelId;
+      let hostelName = data.hostelName;
+      let description = data.description;
+      let universityId = data.universityId;
+      let campusId = data.campusId;
+      let area = data.area;
+      let address = data.address;
+      let ownerUid = data.ownerUid;
+      let moderationStatus = data.moderationStatus;
+      let availabilityStatus = data.availabilityStatus;
+      return hostelId == listingId
+        && hostelName is string
+        && hostelName.size() > 0
+        && hostelName.size() <= 120
+        && description is string
+        && description.size() <= 3000
+        && universityId is string
+        && universityId.size() > 0
+        && universityId.size() <= 100
+        && ('campusId' in data)
+        && (campusId == null || (campusId is string && campusId.size() <= 100))
+        && area is string
+        && area.size() > 0
+        && area.size() <= 150
+        && address is string
+        && address.size() <= 250
+        && ownerUid is string
+        && ownerUid.size() > 0
+        && moderationStatus in ['pending', 'approved', 'rejected', 'suspended']
+        && availabilityStatus in ['available', 'full'];
+    }
+
+    function validAccommodationLocation(data) {
+      let latitude = data.latitude;
+      let longitude = data.longitude;
+      let destinationId = data.nearestDestinationId;
+      return isNumeric(latitude)
+        && latitude >= -90
+        && latitude <= 90
+        && isNumeric(longitude)
+        && longitude >= -180
+        && longitude <= 180
+        && destinationId in ['maseno-main', 'siriba-gate'];
+    }
+
+    function validAccommodationPricing(data) {
+      let rentMonthly = data.rentMonthly;
+      let rentSemester = data.rentSemester;
+      let depositAmount = data.depositAmount;
+      return isNumeric(rentMonthly)
+        && rentMonthly >= 0
+        && ('rentSemester' in data)
+        && (rentSemester == null || (isNumeric(rentSemester) && rentSemester >= 0))
+        && ('depositAmount' in data)
+        && (depositAmount == null || (isNumeric(depositAmount) && depositAmount >= 0));
+    }
+
+    function validAccommodationRooms(data) {
+      let accommodationType = data.accommodationType;
+      let selfContained = data.selfContained;
+      let totalRooms = data.totalRooms;
+      let vacantRooms = data.vacantRooms;
+      let availableBeds = data.availableBeds;
+      let availableSharedSpaces = data.availableSharedSpaces;
+      let roommateRequired = data.roommateRequired;
+      let roommateArrangement = data.roommateArrangement;
+      return accommodationType in [
+          'bedsitter',
+          'single',
+          'double',
+          'one-bedroom',
+          'two-bedroom',
+          'shared'
+        ]
+        && selfContained is bool
+        && ('totalRooms' in data)
+        && (totalRooms == null || (totalRooms is int && totalRooms >= 0))
+        && ('vacantRooms' in data)
+        && (vacantRooms == null || (vacantRooms is int && vacantRooms >= 0))
+        && ('availableBeds' in data)
+        && (availableBeds == null || (availableBeds is int && availableBeds >= 0))
+        && ('availableSharedSpaces' in data)
+        && (availableSharedSpaces == null
+          || (availableSharedSpaces is int && availableSharedSpaces >= 0))
+        && roommateRequired is bool
+        && roommateArrangement is string
+        && roommateArrangement.size() <= 200;
+    }
+
+    function validAccommodationContact(data) {
+      let contactName = data.contactName;
+      let contactPhone = data.contactPhone;
+      let contactMethod = data.contactMethod;
+      return contactName is string
+        && contactName.size() > 0
+        && contactName.size() <= 100
+        && contactPhone is string
+        && contactPhone.size() > 0
+        && contactPhone.size() <= 40
+        && contactMethod in ['phone', 'whatsapp'];
+    }
+
+    function validAccommodationFacilities(data) {
+      let includesWater = data.includesWater;
+      let includesElectricity = data.includesElectricity;
+      let waterAvailable = data.waterAvailable;
+      let water24h = data.water24h;
+      let wifi = data.wifi;
+      let security = data.security;
+      let furnished = data.furnished;
+      let parking = data.parking;
+      let laundry = data.laundry;
+      return includesWater is bool
+        && includesElectricity is bool
+        && waterAvailable is bool
+        && water24h is bool
+        && wifi is bool
+        && security is string
+        && security.size() <= 300
+        && furnished is bool
+        && parking is bool
+        && laundry is bool
+        && data.amenities is list
+        && data.amenities.size() <= 20
+        && data.additionalCharges is list
+        && data.additionalCharges.size() <= 20;
+    }
+
+    function validAccommodationVideo(video) {
+      return video is map
+        && video.keys().hasOnly(['type', 'url', 'publicId', 'caption'])
+        && video.keys().hasAll(['type', 'url', 'publicId', 'caption'])
+        && video.type == 'video'
+        && video.url is string
+        && video.url.matches('https://.*')
+        && video.publicId is string
+        && video.caption is string
+        && video.caption.size() <= 120;
+    }
+
+    function validAccommodationMedia(data) {
+      let media = data.media;
+      let coverPhotoUrl = data.coverPhotoUrl;
+      let videoTour = data.videoTour;
+      return media is list
+        && media.size() <= 10
+        && coverPhotoUrl is string
+        && coverPhotoUrl.size() <= 2048
+        && (coverPhotoUrl == '' || coverPhotoUrl.matches('https://.*'))
+        && ('videoTour' in data)
+        && (videoTour == null || validAccommodationVideo(videoTour));
+    }
+
+    function validAccommodationTrust(data) {
+      let verificationStatus = data.verificationStatus;
+      let verifiedBy = data.verifiedBy;
+      let verifiedAt = data.verifiedAt;
+      let createdAt = data.createdAt;
+      let updatedAt = data.updatedAt;
+      let lastConfirmedAt = data.lastConfirmedAt;
+      let availableFrom = data.availableFrom;
+      return verificationStatus in ['unverified', 'verified']
+        && ('verifiedBy' in data)
+        && (verifiedBy == null || verifiedBy is string)
+        && ('verifiedAt' in data)
+        && (verifiedAt == null || verifiedAt is timestamp)
+        && createdAt is timestamp
+        && updatedAt is timestamp
+        && lastConfirmedAt is timestamp
+        && ('availableFrom' in data)
+        && (availableFrom == null || availableFrom is timestamp);
+    }
+
+    function validAccommodation(listingId, data) {
+      let keys = data.keys();
+      return keys.size() == 48
+        && validAccommodationIdentity(listingId, data)
+        && validAccommodationLocation(data)
+        && validAccommodationPricing(data)
+        && validAccommodationRooms(data)
+        && validAccommodationContact(data)
+        && validAccommodationFacilities(data)
+        && validAccommodationMedia(data)
+        && validAccommodationTrust(data);
+    }
+
+    function accommodationPath(listingId) {
+      return /databases/$(database)/documents/accommodations/$(listingId);
+    }
+
+    function legacyHostelPath(listingId) {
+      return /databases/$(database)/documents/hostels/$(listingId);
+    }
+
+    function validViewingRequestListing(data) {
+      return (data.listingSource == 'accommodations'
+          && exists(accommodationPath(data.listingId))
+          && get(accommodationPath(data.listingId)).data.moderationStatus == 'approved'
+          && get(accommodationPath(data.listingId)).data.ownerUid == data.ownerUid)
+        || (data.listingSource == 'hostels'
+          && exists(legacyHostelPath(data.listingId))
+          && get(legacyHostelPath(data.listingId)).data.ownerUid == data.ownerUid);
+    }
+
+    function validNewViewingRequest(requestId, data) {
+      return data.keys().hasOnly([
+          'listingId',
+          'listingSource',
+          'listingName',
+          'requesterUid',
+          'ownerUid',
+          'requestedFor',
+          'message',
+          'status',
+          'suggestedFor',
+          'responseMessage',
+          'createdAt',
+          'updatedAt',
+          'respondedAt'
+        ])
+        && data.keys().hasAll([
+          'listingId',
+          'listingSource',
+          'listingName',
+          'requesterUid',
+          'ownerUid',
+          'requestedFor',
+          'message',
+          'status',
+          'suggestedFor',
+          'responseMessage',
+          'createdAt',
+          'updatedAt',
+          'respondedAt'
+        ])
+        && data.listingId is string
+        && data.listingName is string
+        && data.listingName.size() <= 120
+        && data.requesterUid == request.auth.uid
+        && requestId == data.requesterUid + '_' + data.listingSource + '_' + data.listingId
+        && data.ownerUid is string
+        && data.ownerUid != request.auth.uid
+        && data.requestedFor is timestamp
+        && data.requestedFor > request.time
+        && data.message is string
+        && data.message.size() <= 1000
+        && data.status == 'pending'
+        && data.suggestedFor == null
+        && data.responseMessage == ''
+        && data.createdAt == request.time
+        && data.updatedAt == request.time
+        && data.respondedAt == null
+        && validViewingRequestListing(data);
+    }
+
+    function validAccommodationReport(reportId, data) {
+      return data.keys().hasOnly([
+          'listingId',
+          'listingSource',
+          'reporterUid',
+          'reason',
+          'details',
+          'status',
+          'createdAt',
+          'updatedAt',
+          'reviewedBy'
+        ])
+        && data.keys().hasAll([
+          'listingId',
+          'listingSource',
+          'reporterUid',
+          'reason',
+          'details',
+          'status',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.listingId is string
+        && data.listingSource == 'accommodations'
+        && data.reporterUid is string
+        && data.reason in ['unavailable', 'misleading', 'safety', 'other']
+        && data.details is string
+        && data.details.size() > 0
+        && data.details.size() <= 1000
+        && data.status in ['open', 'reviewed']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp
+        && (!('reviewedBy' in data) || data.reviewedBy == null || data.reviewedBy is string)
+        && reportId == data.reporterUid + '_' + data.listingId
+        && exists(accommodationPath(data.listingId))
+        && get(accommodationPath(data.listingId)).data.moderationStatus == 'approved';
+    }
+
+    function validOwnerAccommodationIdentity(listingId) {
+      return resource.data.ownerUid == request.auth.uid
+        && request.resource.data.ownerUid == resource.data.ownerUid
+        && request.resource.data.hostelId == listingId
+        && request.resource.data.hostelId == resource.data.hostelId
+        && request.resource.data.universityId == resource.data.universityId
+        && request.resource.data.campusId == resource.data.campusId
+        && request.resource.data.createdAt == resource.data.createdAt
+        && request.resource.data.verificationStatus == resource.data.verificationStatus
+        && request.resource.data.verifiedBy == resource.data.verifiedBy
+        && request.resource.data.verifiedAt == resource.data.verifiedAt
+        && request.resource.data.moderationStatus in ['pending', 'approved', 'rejected', 'suspended']
+        && request.resource.data.updatedAt == request.time
+        && request.resource.data.keys().size() == 48;
+    }
+
+    function validOwnerAccommodationAvailabilityUpdate(changed) {
+      return changed.hasOnly([
+          'availabilityStatus',
+          'vacantRooms',
+          'availableBeds',
+          'lastConfirmedAt',
+          'updatedAt'
+        ])
+        && request.resource.data.availabilityStatus in ['available', 'full']
+        && ('vacantRooms' in request.resource.data)
+        && (request.resource.data.vacantRooms == null
+          || (request.resource.data.vacantRooms is int
+            && request.resource.data.vacantRooms >= 0))
+        && ('availableBeds' in request.resource.data)
+        && (request.resource.data.availableBeds == null
+          || (request.resource.data.availableBeds is int
+            && request.resource.data.availableBeds >= 0))
+        && (!changed.hasAny(['lastConfirmedAt'])
+          || request.resource.data.lastConfirmedAt == request.time);
+    }
+
+    function validOwnerAccommodationEdit(listingId) {
+      return (request.resource.data.moderationStatus == resource.data.moderationStatus
+          || (request.resource.data.moderationStatus == 'pending'
+            && resource.data.moderationStatus in ['pending', 'rejected']))
+        && validAccommodation(listingId, request.resource.data);
+    }
+
+    function validOwnerAccommodationUpdate(listingId) {
+      return signedIn()
+        && resource.data.ownerUid == request.auth.uid
+        && isActiveHostelOwner(request.auth.uid)
+        && validOwnerAccommodationIdentity(listingId)
+        && validOwnerAccommodationChange(listingId);
+    }
+
+    function ownerAccommodationUpdateRoute() {
+      let changed = request.resource.data.diff(resource.data).affectedKeys();
+      return !isPlatformOwner()
+        && resource.data.ownerUid == request.auth.uid
+        && !changed.hasAny([
+          'verificationStatus',
+          'verifiedBy',
+          'verifiedAt'
+        ])
+        && (!changed.hasAny(['moderationStatus'])
+          || (request.resource.data.moderationStatus == 'pending'
+            && resource.data.moderationStatus in ['pending', 'rejected']));
+    }
+
+    function validOwnerAccommodationChange(listingId) {
+      let changed = request.resource.data.diff(resource.data).affectedKeys();
+      let availabilityOnly = changed.hasOnly([
+        'availabilityStatus',
+        'vacantRooms',
+        'availableBeds',
+        'lastConfirmedAt',
+        'updatedAt'
+      ]);
+      return availabilityOnly
+        ? validOwnerAccommodationAvailabilityUpdate(changed)
+        : validOwnerAccommodationEdit(listingId);
+    }
+
+    function validAdminAccommodationVerificationChange(changed) {
+      let verificationChanged = changed.hasAny([
+        'verificationStatus',
+        'verifiedBy',
+        'verifiedAt'
+      ]);
+      return !verificationChanged
+          || (request.resource.data.verificationStatus == 'verified'
+            && request.resource.data.verifiedBy == request.auth.uid
+            && request.resource.data.verifiedAt == request.time)
+          || (request.resource.data.verificationStatus == 'unverified'
+            && request.resource.data.verifiedBy == null
+            && request.resource.data.verifiedAt == null);
+    }
+
+    function validAdminAccommodationUpdate(listingId) {
+      return hasMarketplaceManagementAuthority()
+        && validAdminAccommodationChange(listingId);
+    }
+
+    function validAdminAccommodationChange(listingId) {
+      let changed = request.resource.data.diff(resource.data).affectedKeys();
+      let moderationOnly = changed.hasOnly([
+        'moderationStatus',
+        'verificationStatus',
+        'verifiedBy',
+        'verifiedAt',
+        'updatedAt'
+      ]);
+      return request.resource.data.hostelId == resource.data.hostelId
+        && request.resource.data.hostelId == listingId
+        && request.resource.data.ownerUid == resource.data.ownerUid
+        && request.resource.data.universityId == resource.data.universityId
+        && request.resource.data.campusId == resource.data.campusId
+        && request.resource.data.createdAt == resource.data.createdAt
+        && request.resource.data.updatedAt == request.time
+        && request.resource.data.keys().size() == 48
+        && (moderationOnly
+          ? (request.resource.data.moderationStatus in ['pending', 'approved', 'rejected', 'suspended']
+            && ('verifiedBy' in request.resource.data)
+            && ('verifiedAt' in request.resource.data)
+            && validAdminAccommodationVerificationChange(changed))
+          : (validAccommodation(listingId, request.resource.data)
+            && validAdminAccommodationVerificationChange(changed)));
+    }
+
     match /users/{userId} {
       allow get: if hasPermission('manageStudents')
         || ownsUidProfile(userId)
@@ -819,13 +1307,16 @@ service cloud.firestore {
     match /hostels/{hostelId} {
       allow get, list: if signedIn();
       allow create: if signedIn()
-        && (hasPermission('manageMarketplaceListings')
-          || request.resource.data.ownerUid == request.auth.uid)
-        && request.resource.data.ownerUid is string
+        && request.resource.data.ownerUid == request.auth.uid
+        && (isPlatformOwner()
+          || delegatedAdminHasPermission(request.auth.uid, 'manageMarketplaceListings')
+          || isActiveHostelOwner(request.auth.uid))
+        && listingWithinUserScope(request.auth.uid, request.resource.data)
         && validHostel(request.resource.data);
       allow update: if signedIn()
         && (hasPermission('manageMarketplaceListings')
-          || resource.data.ownerUid == request.auth.uid)
+          || (resource.data.ownerUid == request.auth.uid
+            && isAuthorizedHostelOwner(request.auth.uid)))
         && (
           ('ownerUid' in resource.data
             && request.resource.data.ownerUid == resource.data.ownerUid)
@@ -847,47 +1338,180 @@ service cloud.firestore {
         && validHostel(request.resource.data);
       allow delete: if signedIn()
         && (hasPermission('manageMarketplaceListings')
-          || resource.data.ownerUid == request.auth.uid);
+          || (resource.data.ownerUid == request.auth.uid
+            && isAuthorizedHostelOwner(request.auth.uid)));
     }
 
-    match /announcements/{announcementId} {
-      allow get, list: if signedIn();
-      allow create: if hasPermission('managePlatformAnnouncements')
-        && request.resource.data.keys().hasOnly([
-          'title',
-          'message',
-          'type',
-          'author',
-          'createdAt',
-          'pinned'
-        ])
-        && request.resource.data.keys().hasAll([
-          'title',
-          'message',
-          'type',
-          'author',
-          'createdAt',
-          'pinned'
-        ])
-        && request.resource.data.title is string
-        && request.resource.data.title.size() > 0
-        && request.resource.data.title.size() <= 150
-        && request.resource.data.message is string
-        && request.resource.data.message.size() > 0
-        && request.resource.data.message.size() <= 5000
-        && request.resource.data.type in ['general', 'event', 'urgent']
-        && request.resource.data.author is string
-        && request.resource.data.author.size() <= 100
+    match /hostelOwnerAssignments/{ownerUid} {
+      allow get: if isPlatformOwner() || (signedIn() && request.auth.uid == ownerUid);
+      allow list: if isPlatformOwner();
+      allow create: if isPlatformOwner()
+        && request.resource.data.keys().hasOnly(['uid', 'status', 'assignedBy', 'assignedAt'])
+        && request.resource.data.keys().hasAll(['uid', 'status', 'assignedBy', 'assignedAt'])
+        && request.resource.data.uid == ownerUid
+        && exists(uidProfilePath(ownerUid))
+        && get(uidProfilePath(ownerUid)).data.uid == ownerUid
+        && request.resource.data.status == 'active'
+        && request.resource.data.assignedBy == request.auth.uid
+        && request.resource.data.assignedAt == request.time;
+      allow update: if isPlatformOwner()
+        && request.resource.data.keys().hasOnly(['uid', 'status', 'assignedBy', 'assignedAt'])
+        && request.resource.data.keys().hasAll(['uid', 'status', 'assignedBy', 'assignedAt'])
+        && request.resource.data.uid == ownerUid
+        && request.resource.data.uid == resource.data.uid
+        && request.resource.data.status in ['active', 'suspended', 'revoked']
+        && request.resource.data.assignedBy == request.auth.uid
+        && request.resource.data.assignedAt == resource.data.assignedAt
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'assignedBy']);
+      allow delete: if isPlatformOwner();
+    }
+
+    match /accommodations/{listingId} {
+      allow get, list: if signedIn()
+        && (resource.data.moderationStatus == 'approved'
+          || resource.data.ownerUid == request.auth.uid
+          || hasPermission('manageMarketplaceListings'));
+      allow create: if signedIn()
+        && request.resource.data.ownerUid == request.auth.uid
+        && isAuthorizedHostelOwner(request.auth.uid)
+        && request.resource.data.moderationStatus == 'pending'
+        && request.resource.data.verificationStatus == 'unverified'
+        && request.resource.data.verifiedBy == null
+        && request.resource.data.verifiedAt == null
         && request.resource.data.createdAt == request.time
-        && request.resource.data.pinned == false;
-      allow update: if hasPermission('managePlatformAnnouncements')
-        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['pinned'])
-        && request.resource.data.pinned is bool;
-      allow delete: if hasPermission('managePlatformAnnouncements');
+        && request.resource.data.updatedAt == request.time
+        && request.resource.data.lastConfirmedAt == request.time
+        && validAccommodation(listingId, request.resource.data);
+      allow update: if ownerAccommodationUpdateRoute()
+        ? validOwnerAccommodationUpdate(listingId)
+        : validAdminAccommodationUpdate(listingId);
+      allow delete: if false;
     }
 
-    match /{document=**} {
-      allow read, write: if false;
+    match /savedAccommodations/{userId}/items/{itemId} {
+      allow get, list: if signedIn() && request.auth.uid == userId;
+      allow create: if signedIn()
+        && request.auth.uid == userId
+        && request.resource.data.keys().hasOnly(['listingId', 'source', 'savedAt'])
+        && request.resource.data.keys().hasAll(['listingId', 'source', 'savedAt'])
+        && request.resource.data.listingId is string
+        && request.resource.data.source in ['accommodations', 'hostels']
+        && itemId == request.resource.data.source + '_' + request.resource.data.listingId
+        && request.resource.data.savedAt == request.time
+        && ((request.resource.data.source == 'accommodations'
+            && exists(accommodationPath(request.resource.data.listingId))
+            && get(accommodationPath(request.resource.data.listingId)).data.moderationStatus == 'approved')
+          || (request.resource.data.source == 'hostels'
+            && exists(legacyHostelPath(request.resource.data.listingId))));
+      allow update: if false;
+      allow delete: if signedIn() && request.auth.uid == userId;
     }
+
+    match /viewingRequests/{requestId} {
+      allow get, list: if signedIn()
+        && (isPlatformOwner()
+          || hasPermission('manageMarketplaceListings')
+          || resource.data.requesterUid == request.auth.uid
+          || resource.data.ownerUid == request.auth.uid);
+      allow create: if signedIn() && validNewViewingRequest(requestId, request.resource.data);
+      allow update: if signedIn()
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          'listingId',
+          'listingSource',
+          'listingName',
+          'requesterUid',
+          'ownerUid',
+          'requestedFor',
+          'message',
+          'status',
+          'suggestedFor',
+          'responseMessage',
+          'createdAt',
+          'respondedAt',
+          'updatedAt'
+        ])
+        && requestId == resource.data.requesterUid + '_'
+          + resource.data.listingSource + '_' + resource.data.listingId
+        && request.resource.data.updatedAt == request.time
+        && (
+          (resource.data.status == 'pending'
+            && request.resource.data.status == 'cancelled'
+            && request.resource.data.requesterUid == request.auth.uid
+            && request.resource.data.listingId == resource.data.listingId
+            && request.resource.data.listingSource == resource.data.listingSource
+            && request.resource.data.ownerUid == resource.data.ownerUid
+            && request.resource.data.requestedFor == resource.data.requestedFor
+            && request.resource.data.message == resource.data.message
+            && request.resource.data.createdAt == resource.data.createdAt
+            && request.resource.data.suggestedFor == resource.data.suggestedFor
+            && request.resource.data.responseMessage == resource.data.responseMessage
+            && request.resource.data.respondedAt == resource.data.respondedAt)
+          || (resource.data.status == 'pending'
+            && request.resource.data.status in ['accepted', 'rejected', 'rescheduled']
+            && (resource.data.ownerUid == request.auth.uid
+              || hasPermission('manageMarketplaceListings'))
+            && request.resource.data.respondedAt == request.time
+            && request.resource.data.responseMessage is string
+            && request.resource.data.responseMessage.size() <= 500
+            && (request.resource.data.status == 'rescheduled'
+              ? (request.resource.data.suggestedFor is timestamp
+                && request.resource.data.suggestedFor > request.time)
+              : request.resource.data.suggestedFor == resource.data.suggestedFor)
+            && request.resource.data.listingId == resource.data.listingId
+            && request.resource.data.listingSource == resource.data.listingSource
+            && request.resource.data.listingName == resource.data.listingName
+            && request.resource.data.requesterUid == resource.data.requesterUid
+            && request.resource.data.ownerUid == resource.data.ownerUid
+            && request.resource.data.requestedFor == resource.data.requestedFor
+            && request.resource.data.message == resource.data.message
+            && request.resource.data.createdAt == resource.data.createdAt)
+          || (resource.data.status != 'pending'
+            && request.resource.data.status == 'pending'
+            && request.resource.data.requesterUid == request.auth.uid
+            && request.resource.data.listingId == resource.data.listingId
+            && request.resource.data.listingSource == resource.data.listingSource
+            && request.resource.data.listingName == resource.data.listingName
+            && request.resource.data.ownerUid == resource.data.ownerUid
+            && request.resource.data.requestedFor is timestamp
+            && request.resource.data.requestedFor > request.time
+            && request.resource.data.message is string
+            && request.resource.data.message.size() <= 1000
+            && request.resource.data.suggestedFor == null
+            && request.resource.data.responseMessage == ''
+            && request.resource.data.createdAt == request.time
+            && request.resource.data.respondedAt == null
+            && validViewingRequestListing(request.resource.data))
+        );
+      allow delete: if false;
+    }
+
+    match /accommodationReports/{reportId} {
+      allow get, list: if signedIn()
+        && (hasPermission('manageMarketplaceListings')
+          || resource.data.reporterUid == request.auth.uid);
+      allow create: if signedIn()
+        && request.resource.data.reporterUid == request.auth.uid
+        && request.resource.data.status == 'open'
+        && request.resource.data.updatedAt == request.time
+        && request.resource.data.createdAt == request.time
+        && !('reviewedBy' in request.resource.data)
+        && validAccommodationReport(reportId, request.resource.data);
+      allow update: if hasPermission('manageMarketplaceListings')
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          'status',
+          'reviewedBy',
+          'updatedAt'
+        ])
+        && resource.data.status == 'open'
+        && request.resource.data.status == 'reviewed'
+        && request.resource.data.reviewedBy == request.auth.uid
+        && request.resource.data.updatedAt == request.time
+        && request.resource.data.listingId == resource.data.listingId
+        && request.resource.data.reporterUid == resource.data.reporterUid
+        && request.resource.data.details == resource.data.details
+        && request.resource.data.reason == resource.data.reason;
+      allow delete: if false;
+    }
+
   }
 }

@@ -7,6 +7,7 @@ import {
   initializeTestEnvironment
 } from "@firebase/rules-unit-testing";
 import {
+  Timestamp,
   addDoc,
   collection,
   deleteDoc,
@@ -31,8 +32,7 @@ const allPermissions = [
   "manageOpportunities",
   "manageCampusInformation",
   "manageSafetyReports",
-  "manageSafetyAlerts",
-  "managePlatformAnnouncements"
+  "manageSafetyAlerts"
 ];
 let testEnv;
 
@@ -88,13 +88,74 @@ function publicSnapshot(publicProfileId, data) {
   };
 }
 
+function accommodationListing(hostelId, ownerUid, extras = {}) {
+  const timestamp = new Date();
+  return {
+    hostelId,
+    hostelName: "Campus Home",
+    description: "Student accommodation",
+    universityId: "maseno-university",
+    campusId: null,
+    area: "Siriba",
+    address: "Near campus",
+    ownerUid,
+    moderationStatus: "pending",
+    availabilityStatus: "available",
+    latitude: -0.00368,
+    longitude: 34.6089,
+    nearestDestinationId: "maseno-main",
+    rentMonthly: 8000,
+    rentSemester: null,
+    depositAmount: 8000,
+    accommodationType: "bedsitter",
+    selfContained: true,
+    totalRooms: 10,
+    vacantRooms: 2,
+    availableBeds: 2,
+    availableSharedSpaces: 0,
+    roommateRequired: false,
+    roommateArrangement: "",
+    contactName: "Caretaker",
+    contactPhone: "+254700000000",
+    contactMethod: "phone",
+    includesWater: true,
+    includesElectricity: false,
+    waterAvailable: true,
+    water24h: false,
+    wifi: true,
+    security: "Gate and night guard",
+    furnished: false,
+    parking: false,
+    laundry: false,
+    amenities: ["Study area"],
+    additionalCharges: ["Electricity"],
+    media: [],
+    coverPhotoUrl: "",
+    videoTour: null,
+    verificationStatus: "unverified",
+    verifiedBy: null,
+    verifiedAt: null,
+    createdAt: timestamp,
+    updatedAt: timestamp,
+    lastConfirmedAt: timestamp,
+    availableFrom: null,
+    ...extras
+  };
+}
+
 async function seed(path, data) {
   await testEnv.withSecurityRulesDisabled(async (context) => {
     await setDoc(doc(context.firestore(), path), data);
   });
 }
 
-async function seedAssignment(uid, permissions, role = "administrator", status = "active") {
+async function assertDeniedWithoutExpressionLimit(operation) {
+  const error = await assertFails(operation);
+  assert.equal(error.code, "permission-denied");
+  assert.doesNotMatch(String(error), /maximum of 1000 expressions to evaluate has been reached/i);
+}
+
+async function seedAssignment(uid, permissions, role = "superAdmin", status = "active") {
   await seed(`users/${uid}`, studentProfile(uid, `${uid}@example.edu`));
   await seed(`adminAssignments/${uid}`, {
     uid,
@@ -104,6 +165,16 @@ async function seedAssignment(uid, permissions, role = "administrator", status =
     createdAt: new Date(),
     updatedAt: new Date(),
     lastAuditId: "seeded-assignment"
+  });
+}
+
+async function seedHostelOwner(uid) {
+  await seed(`users/${uid}`, studentProfile(uid, `${uid}@example.edu`));
+  await seed(`hostelOwnerAssignments/${uid}`, {
+    uid,
+    status: "active",
+    assignedBy: platformOwnerUid,
+    assignedAt: new Date()
   });
 }
 
@@ -198,7 +269,7 @@ test("students can read their own UID profile but cannot read or modify another'
   }));
 });
 
-test("students can read their own missing administrator assignment without gaining privileges", async () => {
+test("students can read their own missing Super Admin assignment without gaining privileges", async () => {
   const student = testEnv.authenticatedContext("student-a").firestore();
 
   const ownAssignment = await assertSucceeds(
@@ -208,7 +279,7 @@ test("students can read their own missing administrator assignment without gaini
   await assertFails(getDoc(doc(student, "adminAssignments/student-b")));
   await assertFails(setDoc(doc(student, "adminAssignments/student-a"), {
     uid: "student-a",
-    role: "administrator",
+    role: "superAdmin",
     permissions: ["manageStudents"],
     status: "active"
   }));
@@ -457,40 +528,9 @@ test("chat participants can access legacy email chats and create UID chats witho
   }));
 });
 
-test("ordinary users cannot publish official announcements", async () => {
-  await seedAssignment("admin-a", ["managePlatformAnnouncements"]);
-  const user = testEnv.authenticatedContext("student-a").firestore();
-  await assertFails(addDoc(collection(user, "announcements"), {
-    title: "Notice",
-    message: "Student-created notice",
-    type: "general",
-    author: "Student",
-    createdAt: serverTimestamp(),
-    pinned: false
-  }));
-
-  const claimOnlyUser = testEnv.authenticatedContext("claim-only-admin", { admin: true }).firestore();
-  await assertFails(addDoc(collection(claimOnlyUser, "announcements"), {
-    title: "Notice",
-    message: "Claims alone must not grant access",
-    type: "general",
-    author: "Claim",
-    createdAt: serverTimestamp(),
-    pinned: false
-  }));
-  const admin = testEnv.authenticatedContext("admin-a").firestore();
-  await assertSucceeds(addDoc(collection(admin, "announcements"), {
-    title: "Notice",
-    message: "Official notice",
-    type: "general",
-    author: "Admin",
-    createdAt: serverTimestamp(),
-    pinned: false
-  }));
-});
-
-test("hostel owners and administrators may manage listings but not other owners' listings", async () => {
+test("hostel owners and Super Admins may manage listings but not other owners' listings", async () => {
   await seedAssignment("admin-a", ["manageMarketplaceListings"]);
+  await seedHostelOwner("student-b");
   await seed("hostels/owned-by-b", {
     name: "B Hostel",
     rent: 10000,
@@ -519,6 +559,244 @@ test("hostel owners and administrators may manage listings but not other owners'
   await assertFails(deleteDoc(doc(studentA, "hostels/owned-by-b")));
   await assertFails(updateDoc(doc(studentB, "hostels/legacy"), { name: "Adopted" }));
   await assertSucceeds(updateDoc(doc(admin, "hostels/legacy"), { name: "Admin updated" }));
+});
+
+test("authorized hostel owners can create listings; students cannot", async () => {
+  await seed("users/student-a", studentProfile("student-a", "student-a@example.edu"));
+  await seedAssignment("market-admin", ["manageMarketplaceListings"]);
+  await seedAssignment("students-admin", ["manageStudents"]);
+  await seed("accommodations/pending-listing", accommodationListing("pending-listing", "student-b"));
+  await seed("accommodations/approved-listing", accommodationListing(
+    "approved-listing",
+    "student-b",
+    { moderationStatus: "approved", verificationStatus: "verified", verifiedBy: "admin-a", verifiedAt: new Date() }
+  ));
+  await seedHostelOwner("hostel-owner");
+  const student = testEnv.authenticatedContext("student-a").firestore();
+  const owner = testEnv.authenticatedContext("hostel-owner").firestore();
+  const marketAdmin = testEnv.authenticatedContext("market-admin").firestore();
+  const studentsAdmin = testEnv.authenticatedContext("students-admin").firestore();
+  const listingRef = doc(owner, "accommodations/new-listing");
+  await assertSucceeds(getDoc(doc(student, "accommodations/approved-listing")));
+  await assertFails(getDoc(doc(student, "accommodations/pending-listing")));
+  await assertDeniedWithoutExpressionLimit(setDoc(
+    doc(student, "accommodations/student-listing"),
+    accommodationListing("student-listing", "student-a", {
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+      lastConfirmedAt: serverTimestamp()
+    })
+  ));
+  await assertSucceeds(setDoc(listingRef, accommodationListing("new-listing", "student-a", {
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+    ownerUid: "hostel-owner",
+    lastConfirmedAt: serverTimestamp()
+  })));
+  const adminListingRef = doc(marketAdmin, "accommodations/admin-created-listing");
+  await assertSucceeds(setDoc(adminListingRef, accommodationListing("admin-created-listing", "market-admin", {
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+    lastConfirmedAt: serverTimestamp()
+  })));
+  await assertDeniedWithoutExpressionLimit(setDoc(
+    doc(studentsAdmin, "accommodations/unrelated-admin-listing"),
+    accommodationListing("unrelated-admin-listing", "students-admin", {
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+      lastConfirmedAt: serverTimestamp()
+    })
+  ));
+  await assertFails(setDoc(doc(student, "accommodations/forged-owner"), accommodationListing(
+    "forged-owner",
+    "student-b",
+    {
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+      lastConfirmedAt: serverTimestamp()
+    }
+  )));
+  await assertDeniedWithoutExpressionLimit(updateDoc(listingRef, {
+    verificationStatus: "verified",
+    verifiedBy: "student-a",
+    verifiedAt: serverTimestamp(),
+    updatedAt: serverTimestamp()
+  }));
+  await assertDeniedWithoutExpressionLimit(updateDoc(listingRef, {
+    moderationStatus: "approved",
+    updatedAt: serverTimestamp()
+  }));
+  await assertDeniedWithoutExpressionLimit(updateDoc(doc(student, "accommodations/approved-listing"), {
+    hostelName: "Hijacked home",
+    moderationStatus: "pending",
+    updatedAt: serverTimestamp()
+  }));
+  await assertDeniedWithoutExpressionLimit(updateDoc(listingRef, {
+    hostelName: "Not the assigned owner",
+    updatedAt: serverTimestamp()
+  }));
+  await assertSucceeds(updateDoc(listingRef, {
+    hostelName: "Edited home",
+    moderationStatus: "pending",
+    updatedAt: serverTimestamp()
+  }));
+  await seed("accommodations/rejected-owner-listing", accommodationListing(
+    "rejected-owner-listing",
+    "hostel-owner",
+    { moderationStatus: "rejected" }
+  ));
+  await assertSucceeds(updateDoc(doc(owner, "accommodations/rejected-owner-listing"), {
+    moderationStatus: "pending",
+    updatedAt: serverTimestamp()
+  }));
+  await assertSucceeds(updateDoc(listingRef, {
+    availabilityStatus: "full",
+    vacantRooms: 0,
+    availableBeds: 0,
+    lastConfirmedAt: serverTimestamp(),
+    updatedAt: serverTimestamp()
+  }));
+});
+
+test("only delegated Super Admins can moderate and verify accommodation", async () => {
+  await seedAssignment("market-admin", ["manageMarketplaceListings"]);
+  await seedAssignment("students-admin", ["manageStudents"]);
+  await seed("accommodations/review-me", accommodationListing("review-me", "student-a"));
+  const marketAdmin = testEnv.authenticatedContext("market-admin").firestore();
+  const studentsAdmin = testEnv.authenticatedContext("students-admin").firestore();
+  await assertSucceeds(updateDoc(doc(marketAdmin, "accommodations/review-me"), {
+    moderationStatus: "approved",
+    updatedAt: serverTimestamp()
+  }));
+  await assertSucceeds(updateDoc(doc(marketAdmin, "accommodations/review-me"), {
+    verificationStatus: "verified",
+    verifiedBy: "market-admin",
+    verifiedAt: serverTimestamp(),
+    updatedAt: serverTimestamp()
+  }));
+  await assertDeniedWithoutExpressionLimit(updateDoc(doc(studentsAdmin, "accommodations/review-me"), {
+    moderationStatus: "rejected",
+    updatedAt: serverTimestamp()
+  }));
+  await assertDeniedWithoutExpressionLimit(setDoc(
+    doc(studentsAdmin, "accommodations/unrelated-admin-listing"),
+    accommodationListing("unrelated-admin-listing", "students-admin", {
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+      lastConfirmedAt: serverTimestamp()
+    })
+  ));
+});
+
+test("the Platform Owner can create, moderate, and verify Accommodation listings", async () => {
+  const owner = testEnv.authenticatedContext(platformOwnerUid).firestore();
+  const listingRef = doc(owner, "accommodations/platform-owner-listing");
+  await assertSucceeds(setDoc(listingRef, accommodationListing(
+    "platform-owner-listing",
+    platformOwnerUid,
+    {
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+      lastConfirmedAt: serverTimestamp()
+    }
+  )));
+  await assertSucceeds(updateDoc(listingRef, {
+    moderationStatus: "approved",
+    updatedAt: serverTimestamp()
+  }));
+  await assertSucceeds(updateDoc(listingRef, {
+    verificationStatus: "verified",
+    verifiedBy: platformOwnerUid,
+    verifiedAt: serverTimestamp(),
+    updatedAt: serverTimestamp()
+  }));
+});
+
+test("students can save approved listings and create private viewing requests and reports", async () => {
+  await seed("accommodations/approved-home", accommodationListing(
+    "approved-home",
+    "landlord",
+    { moderationStatus: "approved" }
+  ));
+  const student = testEnv.authenticatedContext("student-a").firestore();
+  const landlord = testEnv.authenticatedContext("landlord").firestore();
+  const outsider = testEnv.authenticatedContext("student-b").firestore();
+  await assertSucceeds(setDoc(doc(student, "savedAccommodations/student-a/items/accommodations_approved-home"), {
+    listingId: "approved-home",
+    source: "accommodations",
+    savedAt: serverTimestamp()
+  }));
+  const requestRef = doc(student, "viewingRequests", "student-a_accommodations_approved-home");
+  await assertSucceeds(setDoc(requestRef, {
+    listingId: "approved-home",
+    listingSource: "accommodations",
+    listingName: "Campus Home",
+    requesterUid: "student-a",
+    ownerUid: "landlord",
+    requestedFor: Timestamp.fromDate(new Date(Date.now() + 24 * 60 * 60 * 1000)),
+    message: "I would like to visit.",
+    status: "pending",
+    suggestedFor: null,
+    responseMessage: "",
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+    respondedAt: null
+  }));
+  await assertDeniedWithoutExpressionLimit(setDoc(
+    doc(student, "viewingRequests", "duplicate-request-id"),
+    {
+      listingId: "approved-home",
+      listingSource: "accommodations",
+      listingName: "Campus Home",
+      requesterUid: "student-a",
+      ownerUid: "landlord",
+      requestedFor: Timestamp.fromDate(new Date(Date.now() + 48 * 60 * 60 * 1000)),
+      message: "Duplicate pending request.",
+      status: "pending",
+      suggestedFor: null,
+      responseMessage: "",
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+      respondedAt: null
+    }
+  ));
+  await assertSucceeds(getDoc(doc(landlord, requestRef.path)));
+  await assertFails(getDoc(doc(outsider, requestRef.path)));
+  await assertSucceeds(updateDoc(doc(landlord, requestRef.path), {
+    status: "accepted",
+    respondedAt: serverTimestamp(),
+    updatedAt: serverTimestamp()
+  }));
+  await assertSucceeds(updateDoc(doc(student, requestRef.path), {
+    requestedFor: Timestamp.fromDate(new Date(Date.now() + 72 * 60 * 60 * 1000)),
+    message: "I would like to request another viewing.",
+    status: "pending",
+    suggestedFor: null,
+    responseMessage: "",
+    createdAt: serverTimestamp(),
+    respondedAt: null,
+    updatedAt: serverTimestamp()
+  }));
+  await assertDeniedWithoutExpressionLimit(updateDoc(doc(student, requestRef.path), {
+    status: "pending",
+    updatedAt: serverTimestamp()
+  }));
+  await assertFails(updateDoc(doc(student, requestRef.path), {
+    status: "accepted",
+    respondedAt: serverTimestamp(),
+    updatedAt: serverTimestamp()
+  }));
+  await assertSucceeds(setDoc(doc(student, "accommodationReports/student-a_approved-home"), {
+    listingId: "approved-home",
+    listingSource: "accommodations",
+    reporterUid: "student-a",
+    reason: "misleading",
+    details: "The availability appears incorrect.",
+    status: "open",
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp()
+  }));
+  await assertFails(getDoc(doc(outsider, "accommodationReports/student-a_approved-home")));
 });
 
 test("discovery exposes only safe profiles and profile owners control their projection", async () => {
@@ -610,17 +888,10 @@ test("the Platform Owner has full administrative access without a custom claim",
 
   await assertSucceeds(getDocs(collection(owner, "users")));
   await assertSucceeds(updateDoc(doc(owner, "hostels/owner-test"), { name: "Owner updated" }));
-  await assertSucceeds(addDoc(collection(owner, "announcements"), {
-    title: "Owner notice",
-    message: "Owner access does not require custom claims.",
-    type: "general",
-    author: "Platform Owner",
-    createdAt: serverTimestamp(),
-    pinned: false
-  }));
+  await assertSucceeds(getDocs(collection(owner, "adminAssignments")));
 });
 
-test("only the Platform Owner can appoint administrators and the owner cannot be assigned or demoted", async () => {
+test("only the Platform Owner can appoint Super Admins and the owner cannot be assigned or demoted", async () => {
   await seed("users/admin-a", studentProfile("admin-a", "admin@example.edu"));
   await seed("users/student-a", studentProfile("student-a", "a@example.edu"));
   await seed("users/ssNAKar9yFTD5i2YsyzN2MxqZJv1", studentProfile(
@@ -630,20 +901,20 @@ test("only the Platform Owner can appoint administrators and the owner cannot be
   const owner = testEnv.authenticatedContext(platformOwnerUid).firestore();
   const delegatedAdmin = testEnv.authenticatedContext("admin-a", { admin: true }).firestore();
   const assignment = {
-    role: "administrator",
-    permissions: ["manageStudents", "managePlatformAnnouncements"],
+    role: "superAdmin",
+    permissions: ["manageStudents", "manageMarketplaceListings"],
     status: "active",
     action: "appointed"
   };
 
   await assertSucceeds(commitOwnerAssignment(owner, "admin-a", assignment));
   const savedAssignment = await assertSucceeds(getDoc(doc(owner, "adminAssignments/admin-a")));
-  assert.equal(savedAssignment.data().role, "administrator");
+  assert.equal(savedAssignment.data().role, "superAdmin");
   assert.deepEqual(savedAssignment.data().permissions, assignment.permissions);
   const ownerAttempt = writeBatch(owner);
   ownerAttempt.set(doc(owner, `adminAssignments/${platformOwnerUid}`), {
     uid: platformOwnerUid,
-    role: "moderator",
+    role: "superAdmin",
     permissions: [],
     status: "suspended",
     createdAt: serverTimestamp(),
@@ -654,7 +925,7 @@ test("only the Platform Owner can appoint administrators and the owner cannot be
 
   await assertFails(setDoc(doc(delegatedAdmin, `adminAssignments/${platformOwnerUid}`), {
     uid: platformOwnerUid,
-    role: "moderator",
+    role: "superAdmin",
     permissions: [],
     status: "suspended",
     createdAt: serverTimestamp(),
@@ -667,7 +938,7 @@ test("the Platform Owner can change permissions, suspend, restore and revoke ass
   await seed("users/admin-a", studentProfile("admin-a", "admin@example.edu"));
   const owner = testEnv.authenticatedContext(platformOwnerUid).firestore();
   await assertSucceeds(commitOwnerAssignment(owner, "admin-a", {
-    role: "administrator",
+    role: "superAdmin",
     permissions: ["manageStudents"],
     status: "active",
     action: "appointed"
@@ -677,9 +948,9 @@ test("the Platform Owner can change permissions, suspend, restore and revoke ass
   let previous = assignmentSnapshot.data();
   await assertSucceeds(commitOwnerAssignment(owner, "admin-a", {
     role: "superAdmin",
-    permissions: ["manageStudents", "managePlatformAnnouncements"],
+    permissions: ["manageStudents", "manageMarketplaceListings"],
     status: "active",
-    action: "role_changed"
+    action: "permissions_changed"
   }, previous));
   assignmentSnapshot = await getDoc(doc(owner, "adminAssignments/admin-a"));
   previous = assignmentSnapshot.data();
@@ -712,7 +983,30 @@ test("the Platform Owner can change permissions, suspend, restore and revoke ass
   assert.equal(audit.size, 5);
 });
 
-test("delegated administrators cannot appoint users or edit assignment and audit records", async () => {
+test("the Platform Owner can remove a retired announcement permission from an assignment", async () => {
+  await seed("users/admin-a", studentProfile("admin-a", "admin@example.edu"));
+  await seed("adminAssignments/admin-a", {
+    uid: "admin-a",
+    role: "administrator",
+    permissions: ["manageMarketplaceListings", "managePlatformAnnouncements"],
+    status: "active",
+    createdAt: new Date(),
+    updatedAt: new Date(),
+    lastAuditId: "legacy-assignment"
+  });
+  const owner = testEnv.authenticatedContext(platformOwnerUid).firestore();
+  const previous = (await getDoc(doc(owner, "adminAssignments/admin-a"))).data();
+  await assertSucceeds(commitOwnerAssignment(owner, "admin-a", {
+    role: "superAdmin",
+    permissions: ["manageMarketplaceListings"],
+    status: "active",
+    action: "role_changed"
+  }, previous));
+  const saved = await assertSucceeds(getDoc(doc(owner, "adminAssignments/admin-a")));
+  assert.deepEqual(saved.data().permissions, ["manageMarketplaceListings"]);
+});
+
+test("Super Admins cannot appoint users or edit assignment and audit records", async () => {
   await seedAssignment("admin-a", allPermissions, "superAdmin");
   await seed("users/student-b", studentProfile("student-b", "b@example.edu"));
   await seed("adminAuditLogs/immutable", {
@@ -731,7 +1025,7 @@ test("delegated administrators cannot appoint users or edit assignment and audit
 
   await assertFails(setDoc(doc(admin, "adminAssignments/student-b"), {
     uid: "student-b",
-    role: "administrator",
+    role: "superAdmin",
     permissions: ["manageStudents"],
     status: "active",
     createdAt: serverTimestamp(),
@@ -746,7 +1040,7 @@ test("delegated administrators cannot appoint users or edit assignment and audit
     actorUid: "admin-a",
     targetUid: "student-b",
     action: "appointed",
-    role: "administrator",
+    role: "superAdmin",
     permissions: ["manageStudents"],
     status: "active",
     previousRole: null,
@@ -762,8 +1056,11 @@ test("delegated administrators cannot appoint users or edit assignment and audit
   await assertFails(deleteDoc(doc(admin, "adminAuditLogs/immutable")));
 });
 
-test("delegated administrators receive only their explicit active permissions", async () => {
-  await seedAssignment("announcements-admin", ["managePlatformAnnouncements"]);
+test("Super Admins receive only their explicit active permissions", async () => {
+  await seedAssignment("listing-admin", ["manageMarketplaceListings"]);
+  await seedAssignment("students-manager", ["manageStudents"]);
+  await seedAssignment("suspended-admin", ["manageMarketplaceListings"], "superAdmin", "suspended");
+  await seedAssignment("revoked-admin", ["manageMarketplaceListings"], "superAdmin", "revoked");
   await seed("hostels/listing", {
     name: "Student hostel",
     rent: 8000,
@@ -773,46 +1070,59 @@ test("delegated administrators receive only their explicit active permissions", 
     lng: 34.603,
     ownerUid: "student-a"
   });
-  await seedAssignment("suspended-admin", ["managePlatformAnnouncements"], "administrator", "suspended");
-  const announcementsAdmin = testEnv.authenticatedContext("announcements-admin").firestore();
+  const listingAdmin = testEnv.authenticatedContext("listing-admin").firestore();
+  const studentsManager = testEnv.authenticatedContext("students-manager").firestore();
   const suspendedAdmin = testEnv.authenticatedContext("suspended-admin").firestore();
+  const revokedAdmin = testEnv.authenticatedContext("revoked-admin").firestore();
 
-  await assertSucceeds(addDoc(collection(announcementsAdmin, "announcements"), {
-    title: "Authorized",
-    message: "Permission-specific access",
-    type: "general",
-    author: "Admin",
-    createdAt: serverTimestamp(),
-    pinned: false
-  }));
-  await assertFails(updateDoc(doc(announcementsAdmin, "hostels/listing"), {
-    name: "Unauthorized"
-  }));
-  await assertFails(getDocs(collection(announcementsAdmin, "users")));
-  await assertFails(addDoc(collection(suspendedAdmin, "announcements"), {
-    title: "Suspended",
-    message: "Suspended admins have no permissions",
-    type: "general",
-    author: "Suspended",
-    createdAt: serverTimestamp(),
-    pinned: false
-  }));
+  await assertSucceeds(updateDoc(doc(listingAdmin, "hostels/listing"), { name: "Authorized" }));
+  await assertFails(getDocs(collection(listingAdmin, "users")));
+  await assertSucceeds(getDocs(collection(studentsManager, "users")));
+  await assertFails(updateDoc(doc(suspendedAdmin, "hostels/listing"), { name: "Suspended" }));
+  await assertFails(updateDoc(doc(revokedAdmin, "hostels/listing"), { name: "Revoked" }));
+});
+
+test("legacy Administrator and Moderator assignments grant no privileges", async () => {
+  await seedAssignment("legacy-administrator", allPermissions, "administrator");
+  await seedAssignment("legacy-moderator", allPermissions, "moderator");
+  await seed("hostels/legacy-role-test", {
+    name: "Protected Hostel",
+    rent: 8000,
+    water: true,
+    wifi: false,
+    lat: -0.003,
+    lng: 34.603,
+    ownerUid: "hostel-owner"
+  });
+  await seed("accommodations/legacy-role-test", accommodationListing(
+    "legacy-role-test",
+    "hostel-owner",
+    { moderationStatus: "pending" }
+  ));
+
+  for (const uid of ["legacy-administrator", "legacy-moderator"]) {
+    const legacyUser = testEnv.authenticatedContext(uid, { admin: true }).firestore();
+    await assertFails(getDocs(collection(legacyUser, "users")));
+    await assertDeniedWithoutExpressionLimit(updateDoc(
+      doc(legacyUser, "hostels/legacy-role-test"),
+      { name: "Unauthorized edit" }
+    ));
+    await assertDeniedWithoutExpressionLimit(updateDoc(
+      doc(legacyUser, "accommodations/legacy-role-test"),
+      { moderationStatus: "approved", updatedAt: serverTimestamp() }
+    ));
+  }
 });
 
 test("ordinary students cannot access administrative operations or promote themselves", async () => {
   await seed("users/student-a", studentProfile("student-a", "a@example.edu"));
   const student = testEnv.authenticatedContext("student-a").firestore();
+  const customClaimStudent = testEnv.authenticatedContext("student-a", { admin: true }).firestore();
 
   await assertFails(getDocs(collection(student, "adminAssignments")));
   await assertFails(getDocs(collection(student, "adminAuditLogs")));
-  await assertFails(addDoc(collection(student, "announcements"), {
-    title: "Forged",
-    message: "Students cannot publish official announcements",
-    type: "general",
-    author: "Student",
-    createdAt: serverTimestamp(),
-    pinned: false
-  }));
+  await assertFails(getDocs(collection(student, "unlistedCollection")));
+  await assertFails(getDocs(collection(customClaimStudent, "users")));
   await assertFails(setDoc(doc(student, "adminAssignments/student-a"), {
     uid: "student-a",
     role: "superAdmin",

@@ -1,9 +1,3 @@
-declare global {
-  interface Window {
-    editHostel: (id: string) => void;
-  }
-}
-
 import {
   createUserWithEmailAndPassword,
   onAuthStateChanged,
@@ -20,33 +14,37 @@ import {
   addDoc,
   setDoc,
   doc,
-  deleteDoc,
-  updateDoc,
   serverTimestamp,
   Timestamp,
   query,
   orderBy,
   limit,
+  startAfter,
   onSnapshot,
   getDoc,
   getDocs,
+  getCountFromServer,
   where,
   documentId,
   runTransaction,
   writeBatch,
   type DocumentData,
-  type DocumentSnapshot
+  type DocumentSnapshot,
+  type QueryDocumentSnapshot
 } from "firebase/firestore";
 import { auth } from "./firebase";
+import {
+  cachedFirestoreRequest,
+  invalidateFirestoreCache
+} from "./firestore-request-cache";
+import { openAccommodationModule } from "./accommodation";
 import { enabledUniversities, pilotUniversityId } from "./config/universities";
 import { registerSW } from "virtual:pwa-register";
 import "leaflet/dist/leaflet.css";
-import hostelImg from "./assets/hostel.png";
-import * as L from "leaflet";
 import "./style.css";
 
-type StudentRole = "student" | "moderator" | "admin";
-type AdminRole = "superAdmin" | "administrator" | "moderator";
+type StudentRole = "student";
+type DelegatedAdminRole = "superAdmin";
 type AdminPermission =
   | "manageStudents"
   | "moderateCommunities"
@@ -54,9 +52,8 @@ type AdminPermission =
   | "manageOpportunities"
   | "manageCampusInformation"
   | "manageSafetyReports"
-  | "manageSafetyAlerts"
-  | "managePlatformAnnouncements";
-type CurrentRole = "student" | "platformOwner" | AdminRole;
+  | "manageSafetyAlerts";
+type CurrentRole = "student" | "platformOwner" | DelegatedAdminRole;
 type AdminAssignmentStatus = "active" | "suspended" | "revoked";
 type VerificationStatus = "unverified" | "pending" | "verified" | "rejected";
 
@@ -112,10 +109,6 @@ type StudentProfileSnapshot = Omit<DiscoverableStudent, "publicProfileId"> & {
   publicProfileId: string;
 };
 
-const MASENO = {
-  lat: -0.003512557416272161,
-  lng: 34.60378890590884
-};
 const PLATFORM_OWNER_UID = "ssNAKar9yFTD5i2YsyzN2MxqZJv1";
 const ADMIN_PERMISSIONS: AdminPermission[] = [
   "manageStudents",
@@ -124,8 +117,7 @@ const ADMIN_PERMISSIONS: AdminPermission[] = [
   "manageOpportunities",
   "manageCampusInformation",
   "manageSafetyReports",
-  "manageSafetyAlerts",
-  "managePlatformAnnouncements"
+  "manageSafetyAlerts"
 ];
 const ADMIN_PERMISSION_LABELS: Record<AdminPermission, string> = {
   manageStudents: "Manage student accounts",
@@ -134,32 +126,13 @@ const ADMIN_PERMISSION_LABELS: Record<AdminPermission, string> = {
   manageOpportunities: "Manage opportunities",
   manageCampusInformation: "Manage campus information",
   manageSafetyReports: "Manage safety reports",
-  manageSafetyAlerts: "Manage safety alerts",
-  managePlatformAnnouncements: "Manage platform announcements"
+  manageSafetyAlerts: "Manage safety alerts"
 };
-const ADMIN_ROLE_LABELS: Record<AdminRole, string> = {
-  superAdmin: "Super Admin",
-  administrator: "Administrator",
-  moderator: "Moderator"
+const DELEGATED_ADMIN_ROLE_LABELS: Record<DelegatedAdminRole, string> = {
+  superAdmin: "Super Admin"
 };
-const ORS_API_KEY = import.meta.env.VITE_ORS_API_KEY;
-const hostelIcon = L.icon({
-  iconUrl: hostelImg,
-  iconSize: [35, 35],
-  iconAnchor: [17, 35],
-  popupAnchor: [0, -30]
-});
+const REQUEST_PAGE_SIZE = 50;
 registerSW({ immediate: true });
-type Hostel = {
-  name?: string;
-  lat: number;
-  lng: number;
-  rent?: number;
-  water?: boolean;
-  wifi?: boolean;
-  distanceKm?: number;
-  durationMin?: number;
-};
 const db = getFirestore();
 const app = document.querySelector("#app") as HTMLElement;
 
@@ -168,7 +141,7 @@ let currentProfile: StudentProfile | null = null;
 let currentRole: CurrentRole = "student";
 let currentIsPlatformOwner = false;
 let currentAdminAssignmentStatus: AdminAssignmentStatus | null = null;
-let currentAssignedAdminRole: AdminRole | null = null;
+let currentAssignedAdminRole: DelegatedAdminRole | null = null;
 let currentPermissions: AdminPermission[] = [];
 let currentUsername: string | null = null;
 let currentEmail: string | null = null;
@@ -180,9 +153,35 @@ let discoveryConnectionsUnsubscribe: (() => void) | null = null;
 let connectionScreenUnsubscribe: (() => void) | null = null;
 let profileConnectionUnsubscribe: (() => void) | null = null;
 let adminAssignmentUnsubscribe: (() => void) | null = null;
+let adminAssignmentDocuments: QueryDocumentSnapshot<DocumentData>[] = [];
+let adminAssignmentCursor: QueryDocumentSnapshot<DocumentData> | null = null;
+let adminAssignmentsLoading = false;
+let pageUnsubscribers: Array<() => void> = [];
+const connectionOperations = new Map<string, Promise<ConnectionStatus>>();
+const publicProfileCacheVersions = new Map<string, number>();
+let chatOpenGeneration = 0;
+
+function trackPageListener(unsubscribe: () => void): () => void {
+  pageUnsubscribers.push(unsubscribe);
+  return unsubscribe;
+}
+
+function stopPageListeners(): void {
+  pageUnsubscribers.forEach((unsubscribe) => unsubscribe());
+  pageUnsubscribers = [];
+}
+
+function invalidateStudentPublicProfileCache(uid: string): void {
+  publicProfileCacheVersions.set(uid, (publicProfileCacheVersions.get(uid) ?? 0) + 1);
+  invalidateFirestoreCache(`uid:${uid}:public-profile`);
+}
+
+function studentPublicProfileCacheVersion(uid: string): number {
+  return publicProfileCacheVersions.get(uid) ?? 0;
+}
 
 function isStudentRole(value: unknown): value is StudentRole {
-  return value === "student" || value === "moderator" || value === "admin";
+  return value === "student";
 }
 
 function normalizeRole(value: unknown): StudentRole {
@@ -190,8 +189,8 @@ function normalizeRole(value: unknown): StudentRole {
   return "student";
 }
 
-function isAdminRole(value: unknown): value is AdminRole {
-  return value === "superAdmin" || value === "administrator" || value === "moderator";
+function isDelegatedAdminRole(value: unknown): value is DelegatedAdminRole {
+  return value === "superAdmin";
 }
 
 function isAdminAssignmentStatus(value: unknown): value is AdminAssignmentStatus {
@@ -205,6 +204,11 @@ function normalizeAdminPermissions(value: unknown): AdminPermission[] {
     const knownPermission = ADMIN_PERMISSIONS.find((candidate) => candidate === permission);
     return knownPermission ? [knownPermission] : [];
   }))];
+}
+
+function permissionsForAudit(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  return value.filter((permission): permission is string => typeof permission === "string");
 }
 
 function normalizeVerificationStatus(value: unknown): VerificationStatus {
@@ -375,7 +379,7 @@ function applyAuthorization(user: User, assignment?: DocumentData): void {
 
   if (
     assignment?.uid === user.uid &&
-    isAdminRole(assignment.role) &&
+    isDelegatedAdminRole(assignment.role) &&
     isAdminAssignmentStatus(assignment.status)
   ) {
     currentAdminAssignmentStatus = assignment.status;
@@ -412,7 +416,7 @@ function watchAuthorization(user: User): Promise<void> {
         }
       },
       (error) => {
-        console.error("Could not load administrator assignment:", error);
+        console.error("Could not load Super Admin assignment:", error);
         currentRole = "student";
         currentAdminAssignmentStatus = null;
         currentAssignedAdminRole = null;
@@ -480,11 +484,11 @@ function hasPermission(permission: AdminPermission): boolean {
 function currentRoleLabel(): string {
   if (currentRole === "platformOwner") return "Platform Owner";
   if (currentAdminAssignmentStatus === "suspended" && currentAssignedAdminRole) {
-    return `${ADMIN_ROLE_LABELS[currentAssignedAdminRole]} (Suspended)`;
+    return `${DELEGATED_ADMIN_ROLE_LABELS[currentAssignedAdminRole]} (Suspended)`;
   }
-  if (currentAdminAssignmentStatus === "revoked") return "Student (Admin access revoked)";
+  if (currentAdminAssignmentStatus === "revoked") return "Student (Super Admin access revoked)";
   if (currentRole === "student") return "Student";
-  return ADMIN_ROLE_LABELS[currentRole];
+  return DELEGATED_ADMIN_ROLE_LABELS[currentRole];
 }
 
 function uniqueUserDocuments<T extends { id: string; data: () => DocumentData }>(
@@ -625,10 +629,31 @@ function publicSnapshot(
   };
 }
 
-async function updateStudentConnection(
+function updateStudentConnection(
   targetPublicProfileId: string,
   action: ConnectionAction,
   knownConnection: ConnectionRecord | null = null
+): Promise<ConnectionStatus> {
+  const key = `${currentStudentUid()}:${targetPublicProfileId}:${action}`;
+  const existingOperation = connectionOperations.get(key);
+  if (existingOperation) return existingOperation;
+
+  const operation = updateStudentConnectionTransaction(
+    targetPublicProfileId,
+    action,
+    knownConnection
+  );
+  connectionOperations.set(key, operation);
+  void operation.finally(() => {
+    if (connectionOperations.get(key) === operation) connectionOperations.delete(key);
+  }).catch(() => undefined);
+  return operation;
+}
+
+async function updateStudentConnectionTransaction(
+  targetPublicProfileId: string,
+  action: ConnectionAction,
+  knownConnection: ConnectionRecord | null
 ): Promise<ConnectionStatus> {
   const uid = currentStudentUid();
   const userRef = doc(db, "users", uid);
@@ -779,16 +804,20 @@ async function updateStudentConnection(
 }
 
 async function loadPublicProfilesById(profileIds: string[]): Promise<Map<string, DocumentData>> {
-  const uniqueIds = [...new Set(profileIds)];
+  const uniqueIds = [...new Set(profileIds)].sort();
+  const uid = currentStudentUid();
   const profiles = new Map<string, DocumentData>();
   for (let index = 0; index < uniqueIds.length; index += 30) {
     const chunk = uniqueIds.slice(index, index + 30);
     if (!chunk.length) continue;
-    const snapshot = await getDocs(
-      query(
-        collection(db, "publicProfiles"),
-        where("discoverable", "==", true),
-        where(documentId(), "in", chunk)
+    const snapshot = await cachedFirestoreRequest(
+      `uid:${uid}:public-profile-batch:${studentPublicProfileCacheVersion(uid)}:${JSON.stringify(chunk)}`,
+      () => getDocs(
+        query(
+          collection(db, "publicProfiles"),
+          where("discoverable", "==", true),
+          where(documentId(), "in", chunk)
+        )
       )
     );
     for (const profile of snapshot.docs) {
@@ -816,6 +845,7 @@ function stopStudentDiscoveryListener(): void {
 }
 
 function stopConnectionUiListeners(): void {
+  stopPageListeners();
   stopStudentDiscoveryListener();
   stopConnectionScreenListener();
   stopProfileConnectionListener();
@@ -1051,6 +1081,7 @@ function setFormBusy(form: HTMLFormElement, busy: boolean, busyText: string): vo
 }
 
 function showProfileLoadError(): void {
+  stopConnectionUiListeners();
   app.innerHTML = `
     <div class="auth-wrapper">
       <section class="auth-card" aria-labelledby="profileErrorTitle">
@@ -1124,6 +1155,7 @@ function completeRegistration(user: User, profile: StudentProfile): void {
 }
 
 function showPendingRegistrationProfile(): void {
+  stopConnectionUiListeners();
   app.innerHTML = `
     <div class="auth-wrapper">
       <section class="auth-card" aria-labelledby="profileSaveErrorTitle">
@@ -1168,6 +1200,7 @@ function showPendingRegistrationProfile(): void {
 
 /* ---------------- HOME ---------------- */
 function showHome() {
+  stopConnectionUiListeners();
   app.innerHTML = `
   <div class="auth-wrapper">
 
@@ -1196,6 +1229,7 @@ function showHome() {
 }
 /* ---------------- REGISTER ---------------- */
 function showRegister() {
+  stopConnectionUiListeners();
   app.innerHTML = `
   <div class="auth-wrapper">
 
@@ -1331,6 +1365,7 @@ function showRegister() {
 }
 /* ---------------- LOGIN ---------------- */
 function showLogin() {
+  stopConnectionUiListeners();
   app.innerHTML = `
     <div class="min-h-screen bg-gradient-to-br from-slate-900 via-slate-800 to-slate-900 text-white">
       
@@ -1363,7 +1398,7 @@ function showLogin() {
           <span class="gradient-text text-emerald-400">LIVE CAMPUS.</span>
         </h1>
         <p class="text-xl text-slate-300 mb-10 max-w-2xl mx-auto fade-in">
-          Your all-in-one student companion. Find hostels, chat with students, explore campus and stay updated.
+          Your all-in-one student companion. Find student accommodation, chat with classmates and explore campus.
         </p>
         
         <!-- Main Buttons -->
@@ -1383,7 +1418,7 @@ function showLogin() {
         </div>
 
         <!-- Feature Cards -->
-        <div class="grid grid-cols-1 md:grid-cols-4 gap-6 mb-20">
+        <div class="grid grid-cols-1 md:grid-cols-3 gap-6 mb-20">
           <div class="glass-card p-6 rounded-2xl hover:scale-105 transition-all duration-300 group">
             <div class="text-4xl mb-4 group-hover:scale-110 transition">🏠</div>
             <h3 class="font-bold text-lg mb-2">Find Hostels</h3>
@@ -1398,11 +1433,6 @@ function showLogin() {
             <div class="text-4xl mb-4 group-hover:scale-110 transition">🛒</div>
             <h3 class="font-bold text-lg mb-2">Buy & Sell</h3>
             <p class="text-slate-400 text-sm">Student marketplace</p>
-          </div>
-          <div class="glass-card p-6 rounded-2xl hover:scale-105 transition-all duration-300 group">
-            <div class="text-4xl mb-4 group-hover:scale-110 transition">📢</div>
-            <h3 class="font-bold text-lg mb-2">Stay Updated</h3>
-            <p class="text-slate-400 text-sm">Campus announcements</p>
           </div>
         </div>
 
@@ -1484,12 +1514,18 @@ function animateCountUp(el: HTMLElement, target: number, duration = 1200) {
 }
 
 async function loadDashboardStats() {
-  const statKeys = ["hostels", "announcements", "active"] as const;
+  const statKeys = ["hostels", "active"] as const;
   const results = await Promise.allSettled([
-    getDocs(collection(db, "hostels")).then((snapshot) => snapshot.size),
-    getDocs(collection(db, "announcements")).then((snapshot) => snapshot.size),
-    getDocs(query(collection(db, "publicProfiles"), where("discoverable", "==", true)))
-      .then((snapshot) => snapshot.size)
+    Promise.all([
+      getCountFromServer(collection(db, "hostels")),
+      getCountFromServer(query(
+        collection(db, "accommodations"),
+        where("universityId", "==", currentProfile?.universityId ?? pilotUniversityId),
+        where("moderationStatus", "==", "approved")
+      ))
+    ]).then(([legacy, current]) => legacy.data().count + current.data().count),
+    getCountFromServer(query(collection(db, "publicProfiles"), where("discoverable", "==", true)))
+      .then((snapshot) => snapshot.data().count)
   ]);
 
   results.forEach((result, index) => {
@@ -1505,9 +1541,9 @@ async function loadDashboardStats() {
 
   if (hasPermission("manageStudents")) {
     try {
-      const usersSnap = await getDocs(collection(db, "users"));
+      const usersCount = await getCountFromServer(collection(db, "users"));
       const usersElement = document.querySelector('[data-stat="users"]') as HTMLElement | null;
-      if (usersElement) animateCountUp(usersElement, uniqueUserDocuments(usersSnap.docs).length);
+      if (usersElement) animateCountUp(usersElement, usersCount.data().count);
     } catch (error) {
       console.error("Could not load student dashboard count:", error);
       const usersElement = document.querySelector('[data-stat="users"]') as HTMLElement | null;
@@ -1517,6 +1553,7 @@ async function loadDashboardStats() {
 }
 
 function showAdminStudents() {
+  stopConnectionUiListeners();
   if (!hasPermission("manageStudents")) {
     showProfile();
     return;
@@ -1530,18 +1567,22 @@ function showAdminStudents() {
         <h1 class="text-xl font-bold bg-gradient-to-r from-purple-400 via-pink-400 to-rose-400 bg-clip-text text-transparent">Students</h1>
       </div>
       <div id="studentsList" class="flex flex-col gap-3"></div>
+      <button id="loadMoreAdminStudents" type="button" class="mt-4 rounded-lg bg-white/10 px-4 py-2" hidden>Load more students</button>
     </div>
   </div>
   `;
 
   document.getElementById("backBtn")?.addEventListener("click", showApp);
 
-  onSnapshot(collection(db, "users"), (snapshot) => {
-    const list = document.getElementById("studentsList");
-    if (!list) return;
-    list.innerHTML = "";
-
-    uniqueUserDocuments(snapshot.docs).forEach((docSnap) => {
+  const list = document.getElementById("studentsList") as HTMLElement;
+  const loadMore = document.getElementById("loadMoreAdminStudents") as HTMLButtonElement;
+  const loadedDocuments = new Map<string, QueryDocumentSnapshot<DocumentData>>();
+  let cursor: QueryDocumentSnapshot<DocumentData> | null = null;
+  let loadedPages = 0;
+  let loading = false;
+  const renderStudents = () => {
+    list.replaceChildren();
+    uniqueUserDocuments([...loadedDocuments.values()]).forEach((docSnap) => {
       const user = docSnap.data();
       const div = document.createElement("div");
       div.className =
@@ -1549,33 +1590,54 @@ function showAdminStudents() {
       div.innerHTML = `
         <div class="flex items-center gap-3">
           <div class="w-10 h-10 rounded-full bg-gradient-to-r from-purple-600 via-pink-600 to-rose-600 flex items-center justify-center font-bold text-sm">
-            ${(user.username || "?").charAt(0).toUpperCase()}
+            ${escapeHtml((user.username || "?").charAt(0).toUpperCase())}
           </div>
           <div class="text-left">
-            <p class="font-semibold">${user.username || "Unknown"}</p>
-            <p class="text-xs text-white/50">${user.email || ""}</p>
+            <p class="font-semibold">${escapeHtml(user.username || "Unknown")}</p>
+            <p class="text-xs text-white/50">${escapeHtml(user.email || "")}</p>
           </div>
         </div>
       `;
       list.appendChild(div);
     });
+  };
+  loadMore.addEventListener("click", async () => {
+    if (loading || !cursor) return;
+    loading = true;
+    loadMore.disabled = true;
+    try {
+      const snapshot = await getDocs(query(
+        collection(db, "users"),
+        orderBy(documentId()),
+        startAfter(cursor),
+        limit(REQUEST_PAGE_SIZE)
+      ));
+      if (!document.getElementById("studentsList")) return;
+      snapshot.docs.forEach((student) => loadedDocuments.set(student.id, student));
+      if (snapshot.docs.length) cursor = snapshot.docs[snapshot.docs.length - 1];
+      loadedPages += 1;
+      renderStudents();
+      loadMore.hidden = snapshot.docs.length < REQUEST_PAGE_SIZE;
+    } catch (error) {
+      console.error("Could not load more student accounts:", error);
+    } finally {
+      loading = false;
+      loadMore.disabled = false;
+    }
   });
-}
-
-function defaultPermissionsForRole(role: AdminRole): AdminPermission[] {
-  if (role === "superAdmin") return [...ADMIN_PERMISSIONS];
-  if (role === "administrator") {
-    return [
-      "manageStudents",
-      "manageMarketplaceListings",
-      "manageOpportunities",
-      "manageCampusInformation",
-      "manageSafetyReports",
-      "manageSafetyAlerts",
-      "managePlatformAnnouncements"
-    ];
-  }
-  return ["moderateCommunities", "manageSafetyReports"];
+  const studentsQuery = query(collection(db, "users"), orderBy(documentId()), limit(REQUEST_PAGE_SIZE));
+  trackPageListener(onSnapshot(studentsQuery, (snapshot) => {
+    snapshot.docs.forEach((student) => loadedDocuments.set(student.id, student));
+    if (loadedPages === 0) loadedPages = 1;
+    if (loadedPages === 1) {
+      if (snapshot.docs.length) cursor = snapshot.docs[snapshot.docs.length - 1];
+      loadMore.hidden = snapshot.docs.length < REQUEST_PAGE_SIZE;
+    }
+    renderStudents();
+  }, (error) => {
+    console.error("Could not load student accounts:", error);
+    list.textContent = "Student accounts could not be loaded.";
+  }));
 }
 
 function formatAdminTimestamp(value: unknown): string {
@@ -1585,6 +1647,7 @@ function formatAdminTimestamp(value: unknown): string {
 }
 
 function showAdminManagement(): void {
+  stopConnectionUiListeners();
   if (!currentIsPlatformOwner) {
     showApp();
     return;
@@ -1604,22 +1667,18 @@ function showAdminManagement(): void {
           <button id="adminManagementBack" class="rounded-xl bg-white/5 px-3 py-2">⬅</button>
           <div>
             <h1 class="text-xl font-bold">Platform Administration</h1>
-            <p class="text-xs text-white/50">Platform Owner controls administrator access and permissions.</p>
+            <p class="text-xs text-white/50">Platform Owner controls Super Admin access and permissions.</p>
           </div>
         </div>
         <form id="adminAssignmentForm" class="mb-8 rounded-2xl border border-white/10 bg-white/5 p-5">
-          <h2 class="mb-4 text-lg font-semibold">Appoint or update administrator</h2>
+          <h2 class="mb-4 text-lg font-semibold">Appoint or update Super Admin</h2>
           <label class="mb-3 block text-sm">Firebase Auth UID
             <input id="adminTargetUid" required maxlength="128" autocomplete="off" class="mt-1 w-full rounded-lg bg-gray-950 p-3 text-white" placeholder="User UID">
           </label>
           <div class="grid gap-3 sm:grid-cols-2">
-            <label class="text-sm">Role
-              <select id="adminRole" class="mt-1 w-full rounded-lg bg-gray-950 p-3 text-white">
-                <option value="superAdmin">Super Admin</option>
-                <option value="administrator">Administrator</option>
-                <option value="moderator">Moderator</option>
-              </select>
-            </label>
+            <p class="text-sm">Role
+              <span class="mt-1 block rounded-lg bg-gray-950 p-3 text-white">Super Admin</span>
+            </p>
             <label class="text-sm">Status
               <select id="adminStatus" class="mt-1 w-full rounded-lg bg-gray-950 p-3 text-white">
                 <option value="active">Active</option>
@@ -1632,7 +1691,7 @@ function showAdminManagement(): void {
             <legend class="mb-2 text-sm font-semibold">Explicit permissions</legend>
             <div class="grid gap-2 sm:grid-cols-2">${permissionOptions}</div>
           </fieldset>
-          <p class="mt-3 text-xs text-white/50">Roles are labels and presets. Only the checked permissions grant administrative access. Administrator management remains Platform Owner-only.</p>
+          <p class="mt-3 text-xs text-white/50">Only checked permissions grant delegated access. Super Admin assignments can be managed only by the Platform Owner.</p>
           <div class="mt-4 flex gap-2">
             <button type="submit" class="rounded-lg bg-purple-600 px-4 py-2 font-semibold">Save assignment</button>
             <button id="adminAssignmentClear" type="button" class="rounded-lg bg-white/10 px-4 py-2">Clear form</button>
@@ -1640,8 +1699,9 @@ function showAdminManagement(): void {
           <p id="adminManagementFeedback" class="mt-3 text-sm" role="status" aria-live="polite"></p>
         </form>
         <section class="mb-8">
-          <h2 class="mb-3 text-lg font-semibold">Administrator assignments</h2>
+          <h2 class="mb-3 text-lg font-semibold">Super Admin assignments</h2>
           <div id="adminAssignmentsList" class="grid gap-3"></div>
+          <button id="loadMoreAdminAssignments" type="button" class="mt-4 rounded-lg bg-white/10 px-4 py-2" hidden>Load more assignments</button>
         </section>
         <section>
           <h2 class="mb-3 text-lg font-semibold">Administrative activity (latest 50)</h2>
@@ -1652,17 +1712,13 @@ function showAdminManagement(): void {
   `;
 
   document.getElementById("adminManagementBack")?.addEventListener("click", showApp);
-  document.getElementById("adminRole")?.addEventListener("change", () => {
-    const roleInput = document.getElementById("adminRole") as HTMLSelectElement;
-    if (isAdminRole(roleInput.value)) {
-      setAdminPermissionCheckboxes(defaultPermissionsForRole(roleInput.value));
-    }
+  document.getElementById("loadMoreAdminAssignments")?.addEventListener("click", () => {
+    void loadMoreAdminAssignments();
   });
   document.getElementById("adminAssignmentClear")?.addEventListener("click", clearAdminAssignmentForm);
   document.getElementById("adminAssignmentForm")?.addEventListener("submit", async (event) => {
     event.preventDefault();
     const uidInput = document.getElementById("adminTargetUid") as HTMLInputElement;
-    const roleInput = document.getElementById("adminRole") as HTMLSelectElement;
     const statusInput = document.getElementById("adminStatus") as HTMLSelectElement;
     const feedback = document.getElementById("adminManagementFeedback");
     const targetUid = uidInput.value.trim();
@@ -1670,23 +1726,22 @@ function showAdminManagement(): void {
       if (feedback) feedback.textContent = "Enter a valid Firebase Auth UID.";
       return;
     }
-    if (!isAdminRole(roleInput.value) || !isAdminAssignmentStatus(statusInput.value)) {
-      if (feedback) feedback.textContent = "Choose a supported role and status.";
+    if (!isAdminAssignmentStatus(statusInput.value)) {
+      if (feedback) feedback.textContent = "Choose a supported assignment status.";
       return;
     }
 
     try {
       await saveAdminAssignment(
         targetUid,
-        roleInput.value,
         getAdminPermissionCheckboxes(),
         statusInput.value
       );
-      if (feedback) feedback.textContent = "Administrator assignment saved.";
+      if (feedback) feedback.textContent = "Super Admin assignment saved.";
       clearAdminAssignmentForm();
       await refreshAdminManagementLists();
     } catch (error) {
-      console.error("Could not save administrator assignment:", error);
+      console.error("Could not save Super Admin assignment:", error);
       if (feedback) feedback.textContent = `Could not save assignment: ${authErrorMessage(error)}`;
     }
   });
@@ -1705,15 +1760,15 @@ function showAdminManagement(): void {
         if (!snapshot.exists()) return;
         const assignment = snapshot.data();
         (document.getElementById("adminTargetUid") as HTMLInputElement).value = uid;
-        (document.getElementById("adminRole") as HTMLSelectElement).value =
-          isAdminRole(assignment.role) ? assignment.role : "administrator";
         (document.getElementById("adminStatus") as HTMLSelectElement).value =
           isAdminAssignmentStatus(assignment.status) ? assignment.status : "active";
         setAdminPermissionCheckboxes(normalizeAdminPermissions(assignment.permissions));
         document.getElementById("adminManagementFeedback")!.textContent =
-          "Edit the assignment, then save. Status changes are audited.";
+          isDelegatedAdminRole(assignment.role)
+            ? "Edit the assignment, then save. Status changes are audited."
+            : "This legacy assignment has no access. Saving converts it to a Super Admin assignment; changes are audited.";
       } catch (error) {
-        console.error("Could not load administrator assignment:", error);
+        console.error("Could not load Super Admin assignment:", error);
         document.getElementById("adminManagementFeedback")!.textContent =
           `Could not load assignment: ${authErrorMessage(error)}`;
       }
@@ -1723,27 +1778,25 @@ function showAdminManagement(): void {
     if (action === "suspend" || action === "restore" || action === "revoke") {
       const nextStatus: AdminAssignmentStatus =
         action === "suspend" ? "suspended" : action === "revoke" ? "revoked" : "active";
-      if (action === "revoke" && !confirm(`Revoke administrator access for ${uid}?`)) return;
+      if (action === "revoke" && !confirm(`Revoke Super Admin access for ${uid}?`)) return;
       try {
         const snapshot = await getDoc(doc(db, "adminAssignments", uid));
         if (!snapshot.exists()) return;
         const assignment = snapshot.data();
-        if (!isAdminRole(assignment.role)) throw new Error("The stored administrator role is invalid.");
         await saveAdminAssignment(
           uid,
-          assignment.role,
           normalizeAdminPermissions(assignment.permissions),
           nextStatus
         );
         await refreshAdminManagementLists();
       } catch (error) {
-        console.error("Could not change administrator status:", error);
+        console.error("Could not change Super Admin status:", error);
         document.getElementById("adminManagementFeedback")!.textContent =
           `Could not change status: ${authErrorMessage(error)}`;
       }
     }
   });
-  setAdminPermissionCheckboxes(defaultPermissionsForRole("superAdmin"));
+  setAdminPermissionCheckboxes([...ADMIN_PERMISSIONS]);
   void refreshAdminManagementLists();
 }
 
@@ -1765,24 +1818,23 @@ function getAdminPermissionCheckboxes(): AdminPermission[] {
 
 function clearAdminAssignmentForm(): void {
   (document.getElementById("adminAssignmentForm") as HTMLFormElement)?.reset();
-  setAdminPermissionCheckboxes(defaultPermissionsForRole("superAdmin"));
+  setAdminPermissionCheckboxes([...ADMIN_PERMISSIONS]);
 }
 
 async function saveAdminAssignment(
   targetUid: string,
-  role: AdminRole,
   permissions: AdminPermission[],
   status: AdminAssignmentStatus
 ): Promise<void> {
   if (!currentIsPlatformOwner || !currentUser) {
-    throw new Error("Only the Platform Owner can manage administrator assignments.");
+    throw new Error("Only the Platform Owner can manage Super Admin assignments.");
   }
   if (targetUid === PLATFORM_OWNER_UID) {
-    throw new Error("The Platform Owner cannot be modified as a delegated administrator.");
+    throw new Error("The Platform Owner cannot be modified as a delegated Super Admin.");
   }
-  if (!isAdminRole(role)) throw new Error("Choose a supported administrator role.");
   if (!isAdminAssignmentStatus(status)) throw new Error("Choose a supported assignment status.");
 
+  const role: DelegatedAdminRole = "superAdmin";
   const uniquePermissions = normalizeAdminPermissions(permissions);
   const userProfile = await getDoc(doc(db, "users", targetUid));
   if (!userProfile.exists() || userProfile.data().uid !== targetUid) {
@@ -1792,17 +1844,19 @@ async function saveAdminAssignment(
   const assignmentRef = doc(db, "adminAssignments", targetUid);
   const existingSnapshot = await getDoc(assignmentRef);
   const existing = existingSnapshot.exists() ? existingSnapshot.data() : undefined;
-  if (existing && (!isAdminRole(existing.role) || !isAdminAssignmentStatus(existing.status))) {
-    throw new Error("The stored administrator assignment is invalid.");
+  if (existing && !isAdminAssignmentStatus(existing.status)) {
+    throw new Error("The stored Super Admin assignment status is invalid.");
   }
   if (!existing && status !== "active") {
-    throw new Error("A new administrator must first be appointed with active status.");
+    throw new Error("A new Super Admin must first be appointed with active status.");
   }
   if (existing) {
-    const existingPermissions = normalizeAdminPermissions(existing.permissions);
+    const existingPermissions = permissionsForAudit(existing.permissions);
     const samePermissions =
       existingPermissions.length === uniquePermissions.length &&
-      existingPermissions.every((permission) => uniquePermissions.includes(permission));
+      existingPermissions.every((permission) =>
+        uniquePermissions.some((candidate) => candidate === permission)
+      );
     if (
       existing.role === role &&
       samePermissions &&
@@ -1838,11 +1892,85 @@ async function saveAdminAssignment(
     permissions: uniquePermissions,
     status,
     previousRole: existing?.role ?? null,
-    previousPermissions: normalizeAdminPermissions(existing?.permissions),
+    previousPermissions: permissionsForAudit(existing?.permissions),
     previousStatus: existing?.status ?? null,
     createdAt: serverTimestamp()
   });
   await batch.commit();
+}
+
+function renderAdminAssignments(assignmentsList: HTMLElement): void {
+  const ownerCard = `
+    <article class="rounded-2xl border border-purple-400/30 bg-purple-900/20 p-4">
+      <p class="font-semibold">${PLATFORM_OWNER_UID}</p>
+      <p class="text-sm text-white/70">Platform Owner · Permanent</p>
+      <p class="mt-1 text-xs text-white/50">Owner identity is enforced by Firestore Rules and cannot be changed here.</p>
+      <ul class="mt-3 flex flex-wrap gap-2">
+        ${ADMIN_PERMISSIONS.map((permission) => `<li class="rounded-full bg-purple-900/50 px-2 py-1 text-xs">${escapeHtml(ADMIN_PERMISSION_LABELS[permission])}</li>`).join("")}
+      </ul>
+    </article>
+  `;
+  assignmentsList.innerHTML = ownerCard + (adminAssignmentDocuments.length
+    ? adminAssignmentDocuments.map((snapshot) => {
+      const assignment = snapshot.data();
+      const role = isDelegatedAdminRole(assignment.role)
+        ? DELEGATED_ADMIN_ROLE_LABELS[assignment.role]
+        : "Legacy assignment (inactive)";
+      const isSuperAdminAssignment = isDelegatedAdminRole(assignment.role);
+      const status = assignment.status === "active" || assignment.status === "suspended" ||
+        assignment.status === "revoked" ? assignment.status : "invalid";
+      const permissions = normalizeAdminPermissions(assignment.permissions);
+      const action = status === "active" ? "suspend" : "restore";
+      const actionLabel = status === "active" ? "Suspend" : "Restore";
+      return `
+        <article class="rounded-2xl border border-white/10 bg-white/5 p-4">
+          <div class="flex flex-wrap items-start justify-between gap-3">
+            <div>
+              <p class="font-semibold">${escapeHtml(snapshot.id)}</p>
+              <p class="text-sm text-white/70">${escapeHtml(role)} · ${escapeHtml(status)}</p>
+              <p class="mt-1 text-xs text-white/50">Updated ${escapeHtml(formatAdminTimestamp(assignment.updatedAt))}</p>
+            </div>
+            <div class="flex gap-2">
+              <button data-admin-action="edit" data-uid="${escapeHtml(snapshot.id)}" class="rounded-lg bg-white/10 px-3 py-1.5 text-sm">${isSuperAdminAssignment ? "Edit" : "Convert to Super Admin"}</button>
+              ${!isSuperAdminAssignment || status === "revoked" || status === "invalid" ? "" : `<button data-admin-action="${action}" data-uid="${escapeHtml(snapshot.id)}" class="rounded-lg bg-white/10 px-3 py-1.5 text-sm">${actionLabel}</button>`}
+              ${status === "revoked" ? "" : `<button data-admin-action="revoke" data-uid="${escapeHtml(snapshot.id)}" class="rounded-lg bg-rose-700/80 px-3 py-1.5 text-sm">Revoke</button>`}
+            </div>
+          </div>
+          <ul class="mt-3 flex flex-wrap gap-2">
+            ${permissions.length
+              ? permissions.map((permission) => `<li class="rounded-full bg-purple-900/50 px-2 py-1 text-xs">${escapeHtml(ADMIN_PERMISSION_LABELS[permission])}</li>`).join("")
+              : '<li class="text-xs text-white/50">No permissions assigned</li>'}
+          </ul>
+        </article>
+      `;
+    }).join("")
+    : '<p class="text-sm text-white/50">No Super Admins appointed.</p>');
+}
+
+async function loadMoreAdminAssignments(): Promise<void> {
+  const list = document.getElementById("adminAssignmentsList");
+  const button = document.getElementById("loadMoreAdminAssignments") as HTMLButtonElement | null;
+  if (!list || !button || !adminAssignmentCursor || adminAssignmentsLoading) return;
+  adminAssignmentsLoading = true;
+  button.disabled = true;
+  try {
+    const snapshot = await getDocs(query(
+      collection(db, "adminAssignments"),
+      orderBy(documentId()),
+      startAfter(adminAssignmentCursor),
+      limit(REQUEST_PAGE_SIZE)
+    ));
+    if (!document.getElementById("adminAssignmentsList")) return;
+    adminAssignmentDocuments.push(...snapshot.docs);
+    if (snapshot.docs.length) adminAssignmentCursor = snapshot.docs[snapshot.docs.length - 1];
+    renderAdminAssignments(list);
+    button.hidden = snapshot.docs.length < REQUEST_PAGE_SIZE;
+  } catch (error) {
+    console.error("Could not load more Super Admin assignments:", error);
+  } finally {
+    adminAssignmentsLoading = false;
+    button.disabled = false;
+  }
 }
 
 async function refreshAdminManagementLists(): Promise<void> {
@@ -1854,61 +1982,31 @@ async function refreshAdminManagementLists(): Promise<void> {
   auditList.innerHTML = '<p class="text-sm text-white/50">Loading activity...</p>';
   try {
     const [assignmentSnapshot, auditSnapshot] = await Promise.all([
-      getDocs(collection(db, "adminAssignments")),
+      getDocs(query(
+        collection(db, "adminAssignments"),
+        orderBy(documentId()),
+        limit(REQUEST_PAGE_SIZE)
+      )),
       getDocs(query(collection(db, "adminAuditLogs"), orderBy("createdAt", "desc"), limit(50)))
     ]);
-
-    const ownerCard = `
-      <article class="rounded-2xl border border-purple-400/30 bg-purple-900/20 p-4">
-        <p class="font-semibold">${PLATFORM_OWNER_UID}</p>
-        <p class="text-sm text-white/70">Platform Owner · Permanent</p>
-        <p class="mt-1 text-xs text-white/50">Owner identity is enforced by Firestore Rules and cannot be changed here.</p>
-        <ul class="mt-3 flex flex-wrap gap-2">
-          ${ADMIN_PERMISSIONS.map((permission) => `<li class="rounded-full bg-purple-900/50 px-2 py-1 text-xs">${escapeHtml(ADMIN_PERMISSION_LABELS[permission])}</li>`).join("")}
-        </ul>
-      </article>
-    `;
-    assignmentsList.innerHTML = ownerCard + (assignmentSnapshot.empty
-      ? '<p class="text-sm text-white/50">No delegated administrators appointed.</p>'
-      : assignmentSnapshot.docs.map((snapshot) => {
-        const assignment = snapshot.data();
-        const role = isAdminRole(assignment.role) ? ADMIN_ROLE_LABELS[assignment.role] : "Unknown role";
-        const status = assignment.status === "active" || assignment.status === "suspended" ||
-          assignment.status === "revoked" ? assignment.status : "invalid";
-        const permissions = normalizeAdminPermissions(assignment.permissions);
-        const action = status === "active" ? "suspend" : "restore";
-        const actionLabel = status === "active" ? "Suspend" : "Restore";
-        return `
-          <article class="rounded-2xl border border-white/10 bg-white/5 p-4">
-            <div class="flex flex-wrap items-start justify-between gap-3">
-              <div>
-                <p class="font-semibold">${escapeHtml(snapshot.id)}</p>
-                <p class="text-sm text-white/70">${escapeHtml(role)} · ${escapeHtml(status)}</p>
-                <p class="mt-1 text-xs text-white/50">Updated ${escapeHtml(formatAdminTimestamp(assignment.updatedAt))}</p>
-              </div>
-              <div class="flex gap-2">
-                <button data-admin-action="edit" data-uid="${escapeHtml(snapshot.id)}" class="rounded-lg bg-white/10 px-3 py-1.5 text-sm">Edit</button>
-                ${status === "revoked" || status === "invalid" ? "" : `<button data-admin-action="${action}" data-uid="${escapeHtml(snapshot.id)}" class="rounded-lg bg-white/10 px-3 py-1.5 text-sm">${actionLabel}</button>`}
-                ${status === "revoked" ? "" : `<button data-admin-action="revoke" data-uid="${escapeHtml(snapshot.id)}" class="rounded-lg bg-rose-700/80 px-3 py-1.5 text-sm">Revoke</button>`}
-              </div>
-            </div>
-            <ul class="mt-3 flex flex-wrap gap-2">
-              ${permissions.length
-                ? permissions.map((permission) => `<li class="rounded-full bg-purple-900/50 px-2 py-1 text-xs">${escapeHtml(ADMIN_PERMISSION_LABELS[permission])}</li>`).join("")
-                : '<li class="text-xs text-white/50">No permissions assigned</li>'}
-            </ul>
-          </article>
-        `;
-      }).join(""));
+    adminAssignmentDocuments = assignmentSnapshot.docs;
+    adminAssignmentCursor = assignmentSnapshot.docs.length
+      ? assignmentSnapshot.docs[assignmentSnapshot.docs.length - 1]
+      : null;
+    renderAdminAssignments(assignmentsList);
+    const loadMore = document.getElementById("loadMoreAdminAssignments") as HTMLButtonElement | null;
+    if (loadMore) loadMore.hidden = assignmentSnapshot.docs.length < REQUEST_PAGE_SIZE;
 
     auditList.innerHTML = auditSnapshot.empty
       ? '<p class="text-sm text-white/50">No administrative activity recorded.</p>'
       : auditSnapshot.docs.map((snapshot) => {
         const record = snapshot.data();
-        const role = isAdminRole(record.role) ? ADMIN_ROLE_LABELS[record.role] : "Unknown role";
-        const previousRole = isAdminRole(record.previousRole)
-          ? ADMIN_ROLE_LABELS[record.previousRole]
-          : null;
+        const role = isDelegatedAdminRole(record.role)
+          ? DELEGATED_ADMIN_ROLE_LABELS[record.role]
+          : "Legacy assignment";
+        const previousRole = isDelegatedAdminRole(record.previousRole)
+          ? DELEGATED_ADMIN_ROLE_LABELS[record.previousRole]
+          : record.previousRole == null ? null : "Legacy assignment";
         const previousPermissions = normalizeAdminPermissions(record.previousPermissions);
         const nextPermissions = normalizeAdminPermissions(record.permissions);
         const previousPermissionLabels = previousPermissions.map(
@@ -1921,7 +2019,7 @@ async function refreshAdminManagementLists(): Promise<void> {
           ? record.action.replace(/([A-Z])/g, " $1").replace(/_/g, " ")
           : "Unknown action";
         const changes = record.action === "appointed"
-          ? "New administrator assignment"
+          ? "New Super Admin assignment"
           : [
               previousRole && previousRole !== role ? `Role: ${previousRole} → ${role}` : "",
               record.previousStatus !== record.status
@@ -1940,7 +2038,7 @@ async function refreshAdminManagementLists(): Promise<void> {
         `;
       }).join("");
   } catch (error) {
-    console.error("Could not load administrator management data:", error);
+    console.error("Could not load Super Admin management data:", error);
     const message = escapeHtml(authErrorMessage(error));
     assignmentsList.innerHTML = `<p class="text-sm text-rose-300">Could not load assignments: ${message}</p>`;
     auditList.innerHTML = `<p class="text-sm text-rose-300">Could not load audit history: ${message}</p>`;
@@ -1962,23 +2060,10 @@ function initBuzzFab() {
     menu?.classList.remove("flex");
   });
 
-  document.getElementById("buzzPost")?.addEventListener("click", () => {
-    menu?.classList.add("hidden");
-    menu?.classList.remove("flex");
-    if (!hasPermission("managePlatformAnnouncements")) {
-      return alert("You do not have permission to post announcements");
-    }
-    openAnnouncements();
-  });
-
   document.getElementById("buzzHostel")?.addEventListener("click", () => {
     menu?.classList.add("hidden");
     menu?.classList.remove("flex");
-    if (!hasPermission("manageMarketplaceListings")) {
-      renderAccountStatus("Hostel listing changes are managed by administrators. Contact an administrator to request an update.");
-      return;
-    }
-    showMapScreen();
+    showAccommodation("list");
   });
 
   document.getElementById("buzzReport")?.addEventListener("click", () => {
@@ -2024,12 +2109,11 @@ function openReportModal() {
 function initBottomNav() {
   const nav = document.querySelector(".bottom-nav");
   if (!nav) return;
-  const [home, chat, map, ann, profile, discover, connections, requests] =
+  const [home, chat, accommodation, profile, discover, connections, requests] =
     nav.querySelectorAll("button");
   home?.addEventListener("click", showApp);
   chat?.addEventListener("click", openChatModule);
-  map?.addEventListener("click", showMapScreen);
-  ann?.addEventListener("click", openAnnouncements);
+  accommodation?.addEventListener("click", () => showAccommodation());
   profile?.addEventListener("click", showProfile);
   discover?.addEventListener("click", showDiscoverStudents);
   connections?.addEventListener("click", showMyConnections);
@@ -2105,7 +2189,7 @@ function showApp() {
           <path d="M155 120 Q200 145 245 120 L250 160 L150 160 Z" fill="url(#gownGradient)" opacity="0.5"/>
         </svg>
         <p class="absolute bottom-3 left-0 right-0 text-center text-xs text-white/60 z-10">
-          Maseno University GIS Edition
+          Student life at Maseno University
         </p>
       </div>
 
@@ -2114,11 +2198,11 @@ function showApp() {
         ${roleBadge ? `<span class="inline-block ml-2 bg-gradient-to-r from-purple-600 to-rose-600 px-3 py-1 rounded-full text-xs font-bold text-white">${roleBadge}</span>` : ""}
       </p>
 
-      <section class="grid grid-cols-2 sm:grid-cols-4 gap-4 mb-10">
+      <section class="grid grid-cols-1 sm:grid-cols-3 gap-4 mb-10">
         ${
           canManageStudents
             ? `<button id="statPrimary" class="${cardClass} p-5 text-center cursor-pointer">
-                <span class="block text-[0.65rem] uppercase tracking-wider text-white/45 mb-1">Students</span>
+                <span class="block text-[0.65rem] uppercase tracking-wider text-white/45 mb-1">Student records</span>
                 <span class="block ${statNum}" data-stat="users">0</span>
               </button>`
             : `<button id="statPrimary" class="${cardClass} p-5 text-center cursor-pointer">
@@ -2129,10 +2213,6 @@ function showApp() {
         <div class="${cardClass} p-5 text-center cursor-default">
           <span class="block text-[0.65rem] uppercase tracking-wider text-white/45 mb-1">Hostels</span>
           <span class="block ${statNum}" data-stat="hostels">0</span>
-        </div>
-        <div class="${cardClass} p-5 text-center cursor-default">
-          <span class="block text-[0.65rem] uppercase tracking-wider text-white/45 mb-1">Updates</span>
-          <span class="block ${statNum}" data-stat="announcements">0</span>
         </div>
         <div class="${cardClass} p-5 text-center cursor-default">
           <span class="block text-[0.65rem] uppercase tracking-wider text-white/45 mb-1">Live Now</span>
@@ -2146,13 +2226,9 @@ function showApp() {
           <span class="text-3xl">💬</span>
           <span class="text-sm font-semibold">Chat</span>
         </button>
-        <button id="annModule" class="${cardClass} flex flex-col items-center justify-center gap-2 p-7 cursor-pointer border-none text-inherit font-[inherit]">
-          <span class="text-3xl">📢</span>
-          <span class="text-sm font-semibold">Announcements</span>
-        </button>
-        <button id="mapModule" class="${cardClass} flex flex-col items-center justify-center gap-2 p-7 cursor-pointer border-none text-inherit font-[inherit]">
-          <span class="text-3xl">🗺️</span>
-          <span class="text-sm font-semibold">Campus Map</span>
+        <button id="accommodationModule" class="${cardClass} flex flex-col items-center justify-center gap-2 p-7 cursor-pointer border-none text-inherit font-[inherit]">
+          <span class="text-3xl">🏠</span>
+          <span class="text-sm font-semibold">Accommodation</span>
         </button>
         <button id="discoverModule" class="${cardClass} flex flex-col items-center justify-center gap-2 p-7 cursor-pointer border-none text-inherit font-[inherit]">
           <span class="text-3xl">🔎</span>
@@ -2170,10 +2246,6 @@ function showApp() {
 
       <h2 class="text-xs font-bold tracking-[0.25em] ${textGrad} mb-4 pl-1">MANAGE DETAILS</h2>
       <div class="grid grid-cols-2 sm:grid-cols-3 gap-4 mb-10">
-        <button class="${cardClass} flex flex-col items-center justify-center gap-2 p-7 cursor-pointer border-none text-inherit font-[inherit]">
-          <span class="text-3xl">📊</span>
-          <span class="text-sm font-semibold">GIS Data Hub</span>
-        </button>
         <button id="profileModule" class="${cardClass} flex flex-col items-center justify-center gap-2 p-7 cursor-pointer border-none text-inherit font-[inherit]">
           <span class="text-3xl">👤</span>
           <span class="text-sm font-semibold">My Profile</span>
@@ -2195,8 +2267,7 @@ function showApp() {
     <nav class="bottom-nav fixed bottom-4 left-1/2 -translate-x-1/2 w-[calc(100%-2rem)] max-w-md flex justify-around py-3 px-2 z-50 bg-white/5 backdrop-blur-xl border border-white/10 rounded-2xl">
       <button aria-label="Home" class="bg-transparent border-none text-2xl cursor-pointer p-2 rounded-xl hover:bg-white/10 hover:scale-110 transition-all duration-200 m-0">🏠</button>
       <button aria-label="Chat" class="bg-transparent border-none text-2xl cursor-pointer p-2 rounded-xl hover:bg-white/10 hover:scale-110 transition-all duration-200 m-0">💬</button>
-      <button aria-label="Map" class="bg-transparent border-none text-2xl cursor-pointer p-2 rounded-xl hover:bg-white/10 hover:scale-110 transition-all duration-200 m-0">🗺️</button>
-      <button aria-label="Announcements" class="bg-transparent border-none text-2xl cursor-pointer p-2 rounded-xl hover:bg-white/10 hover:scale-110 transition-all duration-200 m-0">📢</button>
+      <button aria-label="Accommodation" class="bg-transparent border-none text-2xl cursor-pointer p-2 rounded-xl hover:bg-white/10 hover:scale-110 transition-all duration-200 m-0">🏠</button>
       <button aria-label="Profile" class="bg-transparent border-none text-2xl cursor-pointer p-2 rounded-xl hover:bg-white/10 hover:scale-110 transition-all duration-200 m-0">👤</button>
       <button aria-label="Discover students" class="bg-transparent border-none text-2xl cursor-pointer p-2 rounded-xl hover:bg-white/10 hover:scale-110 transition-all duration-200 m-0">🔎</button>
       <button aria-label="My connections" class="bg-transparent border-none text-2xl cursor-pointer p-2 rounded-xl hover:bg-white/10 hover:scale-110 transition-all duration-200 m-0">🤝</button>
@@ -2205,8 +2276,7 @@ function showApp() {
 
     <div class="fixed bottom-24 right-5 z-50 flex flex-col items-end gap-3">
       <div id="buzzMenu" class="hidden flex-col gap-2">
-        <button id="buzzPost" class="${cardClass} px-4 py-2.5 border-none cursor-pointer text-sm font-semibold text-white whitespace-nowrap font-[inherit]">📝 Post</button>
-        <button id="buzzHostel" class="${cardClass} px-4 py-2.5 border-none cursor-pointer text-sm font-semibold text-white whitespace-nowrap font-[inherit]">${hasPermission("manageMarketplaceListings") ? "🏠 Manage Hostels" : "🏠 Contact Admin"}</button>
+        <button id="buzzHostel" class="${cardClass} px-4 py-2.5 border-none cursor-pointer text-sm font-semibold text-white whitespace-nowrap font-[inherit]">🏠 List a Hostel</button>
         <button id="buzzReport" class="${cardClass} px-4 py-2.5 border-none cursor-pointer text-sm font-semibold text-white whitespace-nowrap font-[inherit]">🚩 Report</button>
       </div>
       <button id="buzzFab" class="px-5 py-3.5 border-none rounded-full cursor-pointer font-bold text-sm text-white bg-gradient-to-r from-purple-600 via-pink-600 to-rose-600 shadow-lg shadow-purple-500/40 shadow-rose-500/30 hover:scale-105 transition-all duration-300 animate-cape-wave m-0">
@@ -2225,8 +2295,7 @@ function showApp() {
   document.getElementById("adminManagementModule")?.addEventListener("click", showAdminManagement);
   document.getElementById("profileModule")?.addEventListener("click", showProfile);
   document.getElementById("chatModule")?.addEventListener("click", openChatModule);
-  document.getElementById("mapModule")?.addEventListener("click", showMapScreen);
-  document.getElementById("annModule")?.addEventListener("click", openAnnouncements);
+  document.getElementById("accommodationModule")?.addEventListener("click", () => showAccommodation());
   document.getElementById("discoverModule")?.addEventListener("click", showDiscoverStudents);
   document.getElementById("connectionsModule")?.addEventListener("click", showMyConnections);
   document.getElementById("requestsModule")?.addEventListener("click", showConnectionRequests);
@@ -2252,6 +2321,7 @@ function openChatModule() {
         </div>
 
         <div id="usersList" class="wa-users"></div>
+        <button id="loadMoreChatUsers" type="button" hidden>Load more students</button>
 
         <button id="backHome">⬅ Back</button>
       </div>
@@ -2270,72 +2340,73 @@ function openChatModule() {
 }
 /* ---------------- USERS LIST ---------------- */
 function loadUsers() {
-  const usersRef = query(
-    collection(db, "publicProfiles"),
-    where("discoverable", "==", true)
-  );
   const usersList = document.getElementById("usersList");
-
   if (!usersList) return;
-
-  onSnapshot(usersRef, (snapshot) => {
-    usersList.innerHTML = "";
-
-    uniqueUserDocuments(snapshot.docs).forEach((docSnap) => {
-      const user = docSnap.data();
-
-      if (docSnap.id === currentProfile?.publicProfileId) return;
-
-      const div = document.createElement("div");
-      div.className = "wa-user";
-
-      div.innerHTML = `
-        <div class="wa-avatar">
-          ${(user.username || "?").charAt(0).toUpperCase()}
-        </div>
-        <div>${user.username || user.fullName || "Student"}</div>
-      `;
-
-      div.onclick = () => openChat(
-        docSnap.id,
-        user.username || user.fullName || "Student"
+  const loadMoreButton = document.getElementById("loadMoreChatUsers") as HTMLButtonElement;
+  const seenProfiles = new Set<string>();
+  const seenUsers = new Set<string>();
+  let cursor: DocumentSnapshot<DocumentData> | null = null;
+  let loading = false;
+  const loadPage = async () => {
+    if (loading) return;
+    loading = true;
+    loadMoreButton.disabled = true;
+    try {
+      const usersRef = query(
+        collection(db, "publicProfiles"),
+        where("discoverable", "==", true),
+        orderBy(documentId()),
+        ...(cursor ? [startAfter(cursor)] : []),
+        limit(REQUEST_PAGE_SIZE)
       );
-
-      usersList.appendChild(div);
-    });
-  }, (error) => {
-    console.error("Could not load chat contacts:", error);
-    usersList.textContent = "Student contacts could not be loaded.";
-  });
+      const snapshot = await getDocs(usersRef);
+      if (!document.getElementById("usersList")) return;
+      if (snapshot.docs.length) cursor = snapshot.docs[snapshot.docs.length - 1];
+      uniqueUserDocuments(snapshot.docs).forEach((docSnap) => {
+        if (seenProfiles.has(docSnap.id)) return;
+        const user = docSnap.data();
+        const email = typeof user.email === "string" ? user.email.toLowerCase() : "";
+        const uid = typeof user.uid === "string" ? user.uid : docSnap.id;
+        const dedupeKey = email || uid;
+        if (seenUsers.has(dedupeKey) || docSnap.id === currentProfile?.publicProfileId) return;
+        seenProfiles.add(docSnap.id);
+        seenUsers.add(dedupeKey);
+        const div = document.createElement("div");
+        div.className = "wa-user";
+        div.innerHTML = `
+          <div class="wa-avatar">
+            ${(user.username || "?").charAt(0).toUpperCase()}
+          </div>
+          <div>${user.username || user.fullName || "Student"}</div>
+        `;
+        div.onclick = () => openChat(
+          docSnap.id,
+          user.username || user.fullName || "Student"
+        );
+        usersList.appendChild(div);
+      });
+      loadMoreButton.hidden = snapshot.docs.length < REQUEST_PAGE_SIZE;
+    } catch (error) {
+      console.error("Could not load chat contacts:", error);
+      usersList.textContent = "Student contacts could not be loaded.";
+    } finally {
+      loading = false;
+      loadMoreButton.disabled = false;
+    }
+  };
+  loadMoreButton.addEventListener("click", () => void loadPage());
+  void loadPage();
 }
 
 /* ---------------- OPEN CHAT ---------------- */
 async function ensureStudentChat(publicProfileId: string): Promise<string> {
   const uid = currentStudentUid();
   const userRef = doc(db, "users", uid);
-  const existingChats = await getDocs(query(
-    collection(db, "chats"),
-    where("participantUids", "array-contains", uid)
-  ));
-  const existingByProfile = existingChats.docs.find((chat) => {
-    const data = chat.data();
-    if (
-      !Array.isArray(data.participantUids) ||
-      data.participantUids.length !== 2 ||
-      !data.participantUids.includes(uid) ||
-      !Array.isArray(data.participantProfileIds) ||
-      data.participantProfileIds.length !== 2
-    ) {
-      return false;
-    }
-    const ownIndex = data.participantUids.indexOf(uid);
-    const otherIndex = ownIndex === 0 ? 1 : 0;
-    return data.participantProfileIds[otherIndex] === publicProfileId;
-  });
-  if (existingByProfile) return existingByProfile.id;
-
   const targetProfileRef = doc(db, "publicProfiles", publicProfileId);
-  const targetSnapshot = await getDoc(targetProfileRef);
+  const targetSnapshot = await cachedFirestoreRequest(
+    `uid:${uid}:public-profile:${studentPublicProfileCacheVersion(uid)}:${publicProfileId}`,
+    () => getDoc(targetProfileRef)
+  );
   if (!targetSnapshot.exists() || targetSnapshot.data().discoverable !== true) {
     throw new Error("This student is no longer available for chat.");
   }
@@ -2397,6 +2468,8 @@ async function ensureStudentChat(publicProfileId: string): Promise<string> {
 }
 
 function openChat(otherPublicProfileId: string, username: string) {
+  stopPageListeners();
+  const generation = ++chatOpenGeneration;
   const chatArea = document.getElementById("chatArea")!;
 
   chatArea.innerHTML = `
@@ -2434,14 +2507,18 @@ function openChat(otherPublicProfileId: string, username: string) {
   void (async () => {
     try {
       const chatId = await ensureStudentChat(otherPublicProfileId);
-      if (!document.getElementById("messages")) return;
+      if (generation !== chatOpenGeneration || !document.getElementById("messages")) return;
       sendButton.disabled = false;
       messageInput.disabled = false;
       sendButton.addEventListener("click", () => {
         void sendMessage(chatId);
       });
+      messageInput.addEventListener("keydown", (event) => {
+        if (event.key === "Enter") void sendMessage(chatId);
+      });
       loadMessages(chatId);
     } catch (error) {
+      if (generation !== chatOpenGeneration) return;
       console.error("Could not open student chat:", error);
       const messages = document.getElementById("messages");
       if (messages) {
@@ -2453,52 +2530,72 @@ function openChat(otherPublicProfileId: string, username: string) {
 /* ---------------- SEND MESSAGE ---------------- */
 async function sendMessage(chatId: string) {
   const input = document.getElementById("msgInput") as HTMLInputElement;
+  const sendButton = document.getElementById("sendBtn") as HTMLButtonElement | null;
+  const message = input?.value.trim();
 
-  if (!input.value.trim() || !currentEmail || !currentUser) return;
+  if (!message || !currentEmail || !currentUser || sendButton?.disabled) return;
+  if (sendButton) sendButton.disabled = true;
+  input.disabled = true;
 
-  await addDoc(collection(db, "chats", chatId, "messages"), {
-    text: input.value.trim(),
-    sender: currentEmail,
-    senderUid: currentUser.uid,
-    createdAt: serverTimestamp()
-  });
-  input.value = "";
+  try {
+    await addDoc(collection(db, "chats", chatId, "messages"), {
+      text: message,
+      sender: currentEmail,
+      senderUid: currentUser.uid,
+      createdAt: serverTimestamp()
+    });
+    if (input.value.trim() === message) input.value = "";
+  } catch (error) {
+    console.error("Could not send chat message:", error);
+    const messages = document.getElementById("messages");
+    if (messages) messages.setAttribute("aria-label", "Message could not be sent. Please retry.");
+  } finally {
+    if (document.getElementById("msgInput") === input) {
+      input.disabled = false;
+      if (sendButton) sendButton.disabled = false;
+    }
+  }
 }
 /* ---------------- LOAD MESSAGES ---------------- */
 function loadMessages(chatId: string) {
   if (!currentEmail) return;
 
-  const q = query(
-    collection(db, "chats", chatId, "messages"),
-    orderBy("createdAt")
-  );
+  const messagesDiv = document.getElementById("messages");
+  if (!messagesDiv) return;
+  const loadEarlierButton = document.createElement("button");
+  loadEarlierButton.type = "button";
+  loadEarlierButton.textContent = "Load earlier messages";
+  loadEarlierButton.hidden = true;
+  messagesDiv.replaceChildren(loadEarlierButton);
 
-  onSnapshot(q, (snapshot) => {
-    const messagesDiv = document.getElementById("messages");
-    if (!messagesDiv) return;
-
-    messagesDiv.innerHTML = "";
-
+  const messageDocuments = new Map<string, QueryDocumentSnapshot<DocumentData>>();
+  let olderCursor: QueryDocumentSnapshot<DocumentData> | null = null;
+  let loadingOlder = false;
+  let hasMoreMessages = false;
+  let initialSnapshotReceived = false;
+  const messagesRef = collection(db, "chats", chatId, "messages");
+  const renderMessages = (preserveScroll = false) => {
+    const previousHeight = messagesDiv.scrollHeight;
+    const previousTop = messagesDiv.scrollTop;
+    messagesDiv.replaceChildren(loadEarlierButton);
+    const orderedMessages = [...messageDocuments.values()].sort((left, right) => {
+      const leftTime = left.data()?.createdAt?.toMillis?.() ?? 0;
+      const rightTime = right.data()?.createdAt?.toMillis?.() ?? 0;
+      return leftTime - rightTime || left.id.localeCompare(right.id);
+    });
     let lastDate: string | null = null;
 
-    snapshot.forEach((docSnap) => {
+    orderedMessages.forEach((docSnap) => {
       const msg = docSnap.data();
-
       const isMe = msg.sender === currentEmail;
-
       const dateObj = msg.createdAt?.toDate?.();
-
-      // FORMAT TIME
       const time = dateObj
         ? new Date(dateObj).toLocaleTimeString([], {
             hour: "2-digit",
             minute: "2-digit"
           })
         : "";
-
-      // FORMAT DATE (Today / Yesterday / Full date)
       let formattedDate = "";
-
       if (dateObj) {
         const today = new Date();
         const yesterday = new Date();
@@ -2513,7 +2610,6 @@ function loadMessages(chatId: string) {
         }
       }
 
-      // 👉 DATE SEPARATOR (THIS IS THE KEY PART)
       if (formattedDate && formattedDate !== lastDate) {
         const sep = document.createElement("div");
 
@@ -2529,464 +2625,85 @@ function loadMessages(chatId: string) {
         lastDate = formattedDate;
       }
 
-      // MESSAGE BUBBLE
       const div = document.createElement("div");
-
       div.className = `wa-msg ${isMe ? "me" : "them"}`;
-
-      div.innerHTML = `
-        <div>${msg.text}</div>
-        <div class="wa-time">${time}</div>
-      `;
-
+      const text = document.createElement("div");
+      text.textContent = typeof msg.text === "string" ? msg.text : "";
+      const timeElement = document.createElement("div");
+      timeElement.className = "wa-time";
+      timeElement.textContent = time;
+      div.append(text, timeElement);
       messagesDiv.appendChild(div);
     });
-
-    // auto scroll
-    messagesDiv.scrollTop = messagesDiv.scrollHeight;
-  });
-}
-
-function openAnnouncements() {
-  const canManageAnnouncements = hasPermission("managePlatformAnnouncements");
-  app.innerHTML = `
-  <div class="ann-container">
-
-    <div class="ann-header">
-      📢 Announcements
-      <button id="backBtn">⬅</button>
-    </div>
-
-    ${canManageAnnouncements ? `
-<div class="ann-create">
-  <input id="title" placeholder="Title" />
-  <textarea id="message" placeholder="Message"></textarea>
-
-  <select id="type">
-    <option value="general">General</option>
-    <option value="event">Event</option>
-    <option value="urgent">Urgent</option>
-  </select>
-
-  <button id="postBtn">Post</button>
-</div>
-` : ""}
-    <div id="annList" class="ann-list"></div>
-
-  </div>
-  `;
-
-  document.getElementById("backBtn")?.addEventListener("click", showApp);
-
-  if (canManageAnnouncements) {
-  document.getElementById("postBtn")
-    ?.addEventListener("click", postAnnouncement);
-}
-  loadAnnouncements();
-}
-
-async function postAnnouncement() {
-  if (!hasPermission("managePlatformAnnouncements")) {
-    alert("You do not have permission to post announcements");
-    return;
-  }
-  const titleInput = document.getElementById("title") as HTMLInputElement;
-  const messageInput = document.getElementById("message") as HTMLTextAreaElement;
-  const typeInput = document.getElementById("type") as HTMLSelectElement;
-
-  const title = titleInput.value.trim();
-  const message = messageInput.value.trim();
-  const type = typeInput.value;
-
-  if (!title || !message) {
-    alert("Fill all fields");
-    return;
-  }
-
-  try {
-    await addDoc(collection(db, "announcements"), {
-      title,
-      message,
-      type,
-      author: currentUsername || "Admin",
-      createdAt: serverTimestamp(),
-      pinned: false
-    });
-
-    titleInput.value = "";
-    messageInput.value = "";
-
-    alert("Announcement posted successfully");
-  } catch (error) {
-    console.error("Error posting announcement:", error);
-    alert("Failed to post announcement");
-  }
-}
-function loadAnnouncements() {
-  const canManageAnnouncements = hasPermission("managePlatformAnnouncements");
-  const q = query(
-    collection(db, "announcements"),
-    orderBy("createdAt", "desc")
-  );
-
-  onSnapshot(q, (snapshot) => {
-    const annList = document.getElementById("annList");
-    if (!annList) return;
-
-    annList.innerHTML = "";
-
-    snapshot.forEach((docSnap) => {
-      const ann = docSnap.data();
-
-      const div = document.createElement("div");
-      div.className = "ann-card";
-
-      const time = ann.createdAt?.toDate
-        ? new Date(ann.createdAt.toDate()).toLocaleString()
-        : "";
-
-      div.innerHTML = `
-        <div class="ann-type ${ann.type}">
-          ${(ann.type || "general").toUpperCase()}
-        </div>
-
-        <h3>${ann.title || ""}</h3>
-        <p>${ann.message || ""}</p>
-
-        <div class="ann-meta">
-          👤 ${ann.author || "Unknown"} • 🕒 ${time}
-        </div>
-
-        ${
-          canManageAnnouncements
-            ? `
-              <div class="ann-actions">
-                <button class="pin-btn">
-                  ${ann.pinned ? "📌 Unpin" : "📌 Pin"}
-                </button>
-
-                <button class="delete-btn">
-                  🗑 Delete
-                </button>
-              </div>
-            `
-            : ""
-        }
-      `;
-
-      annList.appendChild(div);
-
-      const deleteBtn = div.querySelector(".delete-btn");
-      const pinBtn = div.querySelector(".pin-btn");
-
-      pinBtn?.addEventListener("click", async () => {
-        await updateDoc(doc(db, "announcements", docSnap.id), {
-          pinned: !ann.pinned
-        });
-      });
-
-      deleteBtn?.addEventListener("click", async () => {
-        if (!confirm("Delete this announcement?")) return;
-
-        await deleteDoc(doc(db, "announcements", docSnap.id));
-      });
-    });
-  });
-
-
-}
-function showMapScreen() {
-  app.innerHTML = `
-    <div class="map-container">
-      <div id="map" style="height: 80vh; width: 100%;"></div>
-
-      <div id="hostelForm" class="hostel-form" style="display:none;">
-        <h3>Add Hostel</h3>
-
-        <input id="hostelName" placeholder="Hostel name">
-        <input id="hostelRent" type="number" placeholder="Rent">
-
-        <label><input type="checkbox" id="waterCheck"> Water</label>
-        <label><input type="checkbox" id="wifiCheck"> WiFi</label>
-
-        <button id="saveHostelBtn">Save</button>
-        <button id="cancelHostelBtn">Cancel</button>
-      </div>
-      <button id="backBtn" class="map-back-btn">⬅ Back to Dashboard</button>
-    </div>
-  `;
-
-  document.getElementById("backBtn")?.addEventListener("click", showApp);
-  setupHostelForm();
-  setTimeout(() => initMap(), 100);
-}
-
-/* ========= EDIT ========= */
-
-(window as any).editHostel = async (id: string) => {
-  if (!hasPermission("manageMarketplaceListings")) return;
-  const snap = await getDoc(doc(db, "hostels", id));
-  if (!snap.exists()) return;
-
-  const data = snap.data();
-
-  const form = document.getElementById("hostelForm") as HTMLElement;
-
-  const nameInput = document.getElementById("hostelName") as HTMLInputElement;
-  const rentInput = document.getElementById("hostelRent") as HTMLInputElement;
-  const waterCheck = document.getElementById("waterCheck") as HTMLInputElement;
-  const wifiCheck = document.getElementById("wifiCheck") as HTMLInputElement;
-
-  // fill form with existing data
-  nameInput.value = data.name || "";
-  rentInput.value = data.rent ?? "";
-  waterCheck.checked = data.water || false;
-  wifiCheck.checked = data.wifi || false;
-
-  form.style.display = "block";
-  const heading = form.querySelector("h3");
-  if (heading) heading.textContent = "Update Hostel";
-
-  // store edit state
-  (window as any).editMode = true;
-  (window as any).editId = id;
-};
-/* ========= DELETE ========= */
-
-(window as any).deleteHostel = async (id: string) => {
-  if (!hasPermission("manageMarketplaceListings")) {
-    alert("You do not have permission to manage marketplace listings");
-    return;
-  }
-
-  if (!confirm("Delete this hostel?")) return;
-
-  await deleteDoc(doc(db, "hostels", id));
-
-  alert("Hostel deleted");
-};
-async function getRouteDistance(
-  startLat: number,
-  startLng: number,
-  endLat: number,
-  endLng: number
-) {
-  try {
-    if (!ORS_API_KEY) {
-      throw new Error("VITE_ORS_API_KEY is not configured.");
+    if (preserveScroll) {
+      messagesDiv.scrollTop = previousTop + messagesDiv.scrollHeight - previousHeight;
+    } else {
+      messagesDiv.scrollTop = messagesDiv.scrollHeight;
     }
-
-    const response = await fetch(
-      "https://api.openrouteservice.org/v2/directions/foot-walking",
-      {
-        method: "POST",
-        headers: {
-          Authorization: ORS_API_KEY,
-          "Content-Type": "application/json"
-        },
-        body: JSON.stringify({
-          coordinates: [
-            [startLng, startLat],
-            [endLng, endLat]
-          ]
-        })
-      }
-    );
-
-    if (!response.ok) {
-      throw new Error(`OpenRouteService returned HTTP ${response.status}.`);
-    }
-
-    const data = await response.json();
-    const summary = data.routes?.[0]?.summary;
-    if (
-      typeof summary?.distance !== "number" ||
-      typeof summary?.duration !== "number"
-    ) {
-      throw new Error("OpenRouteService response did not contain route details.");
-    }
-
-    return {
-      distanceKm: summary.distance / 1000,
-      durationMin: summary.duration / 60
-    };
-
-  } catch (error) {
-    console.error("Could not calculate hostel walking route:", error);
-    return {
-      distanceKm: null,
-      durationMin: null
-    };
-  }
-}
-
-async function initMap() {
-
-  const oldMap = document.getElementById("map");
-  if (!oldMap) return;
-
-  const map = L.map("map").setView([-0.00368, 34.6089], 14);
-
-  const osm = L.tileLayer(
-    "https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png",
-    {
-      attribution: "© OpenStreetMap"
-    }
-  );
-
-  const satellite = L.tileLayer(
-    "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
-    {
-      attribution: "© Esri"
-    }
-  );
-
-  osm.addTo(map);
-
-  L.control.layers({
-    Street: osm,
-    Satellite: satellite
-  }).addTo(map);
-
-  L.circle([-0.00368, 34.6089], {
-    radius: 8000,
-    color: "blue",
-    fillOpacity: 0.05
-  }).addTo(map);
- L.marker([-0.003512557416272161, 34.60378890590884]).addTo(map)
-  .bindPopup("Siriba Gate");
-
-  loadHostels(map);
-
-map.on("click", (e: any) => {
-  if (!hasPermission("manageMarketplaceListings")) return;
-
-  (window as any).pendingHostelLocation = e.latlng;
-
-  const form = document.getElementById("hostelForm") as HTMLElement;
-  form.style.display = "block";
-  const heading = form.querySelector("h3");
-  if (heading) heading.textContent = "Add Hostel";
-  (document.getElementById("hostelName") as HTMLInputElement).value = "";
-  (document.getElementById("hostelRent") as HTMLInputElement).value = "";
-  (document.getElementById("waterCheck") as HTMLInputElement).checked = false;
-  (document.getElementById("wifiCheck") as HTMLInputElement).checked = false;
-
-  // reset edit mode
-  (window as any).editMode = false;
-  (window as any).editId = null;
-});
-}
-
-function loadHostels(map: L.Map) {
-
-  onSnapshot(collection(db, "hostels"), (snapshot) => {
-
-    snapshot.forEach((docSnap) => {
-
-      const h = docSnap.data() as Hostel;
-      const id = docSnap.id;
-
-      if (!h.lat || !h.lng) return;
-
-      const marker = L.marker(
-  [h.lat, h.lng],
-  { icon: hostelIcon }
-).addTo(map);
-
-      marker.bindPopup(`
-  <b>${h.name || "Unknown Hostel"}</b><br><br>
-
-  💰 Rent: ${h.rent ?? "N/A"}<br>
-  🚰 Water: ${h.water ? "Available" : "Not available"}<br>
-  📶 WiFi: ${h.wifi ? "Available" : "Not available"}<br>
-
-  📍 Distance: ${h.distanceKm ? h.distanceKm.toFixed(2) + " km" : "N/A"}<br>
-  ⏱ Time: ${h.durationMin ? Math.round(h.durationMin) + " min walk" : "N/A"}<br><br>
-
-  ${hasPermission("manageMarketplaceListings") ? `
-    <button id="edit-${id}">✏ Edit</button>
-    <button id="del-${id}">🗑 Delete</button>
-  ` : ""}
-`);
-marker.on("popupopen", () => {
-  const delBtn = document.getElementById(`del-${id}`);
-  const editBtn = document.getElementById(`edit-${id}`);
-
-  editBtn?.addEventListener("click", () => {
-    void (window as any).editHostel(id);
-  });
-
-  delBtn?.addEventListener("click", async () => {
-    if (!hasPermission("manageMarketplaceListings")) return;
-    if (!confirm("Delete hostel?")) return;
-    await deleteDoc(doc(db, "hostels", id));
-  });
-});
-    });
-
-  });
-
-}
-function setupHostelForm() {
-  const saveBtn = document.getElementById("saveHostelBtn");
-
-  saveBtn?.addEventListener("click", async () => {
-    if (!hasPermission("manageMarketplaceListings")) {
-      return;
-    }
-    const loc = (window as any).pendingHostelLocation;
-    const name = (document.getElementById("hostelName") as HTMLInputElement).value;
-    const rent = Number((document.getElementById("hostelRent") as HTMLInputElement).value);
-    const water = (document.getElementById("waterCheck") as HTMLInputElement).checked;
-    const wifi = (document.getElementById("wifiCheck") as HTMLInputElement).checked;
-
-    if (!name.trim()) return alert("Enter name");
-
-    const isEdit = (window as any).editMode;
-    const editId = (window as any).editId;
-    if (!isEdit && !loc) return alert("Click the map to choose a hostel location.");
-
+  };
+  loadEarlierButton.addEventListener("click", async () => {
+    if (loadingOlder || !olderCursor) return;
+    loadingOlder = true;
+    loadEarlierButton.disabled = true;
     try {
-      if (isEdit && editId) {
-        await updateDoc(doc(db, "hostels", editId), { name, rent, water, wifi });
-        alert("Hostel updated.");
-      } else {
-        const route = await getRouteDistance(MASENO.lat, MASENO.lng, loc.lat, loc.lng);
-        await addDoc(collection(db, "hostels"), {
-          name: name.trim(),
-          rent,
-          water,
-          wifi,
-          ownerUid: currentStudentUid(),
-          lat: loc.lat,
-          lng: loc.lng,
-          distanceKm: route.distanceKm,
-          durationMin: route.durationMin
-        });
-        alert("Hostel added.");
-      }
-
-      (window as any).editMode = false;
-      (window as any).editId = null;
-      (document.getElementById("hostelForm") as HTMLElement).style.display = "none";
-      const heading = document.querySelector("#hostelForm h3");
-      if (heading) heading.textContent = "Add Hostel";
+      const snapshot = await getDocs(query(
+        messagesRef,
+        orderBy("createdAt", "desc"),
+        startAfter(olderCursor),
+        limit(REQUEST_PAGE_SIZE)
+      ));
+      if (document.getElementById("messages") !== messagesDiv) return;
+      if (snapshot.docs.length) olderCursor = snapshot.docs[snapshot.docs.length - 1];
+      snapshot.docs.forEach((message) => messageDocuments.set(message.id, message));
+      hasMoreMessages = snapshot.docs.length === REQUEST_PAGE_SIZE;
+      renderMessages(true);
+      loadEarlierButton.hidden = !hasMoreMessages;
     } catch (error) {
-      console.error("Could not save hostel:", error);
-      alert("The hostel could not be saved. Check your connection and permissions, then try again.");
+      console.error("Could not load earlier chat messages:", error);
+    } finally {
+      loadingOlder = false;
+      loadEarlierButton.disabled = false;
     }
   });
 
-  document.getElementById("cancelHostelBtn")?.addEventListener("click", () => {
-    (document.getElementById("hostelForm") as HTMLElement).style.display = "none";
-    (window as any).editMode = false;
-    (window as any).editId = null;
-    const heading = document.querySelector("#hostelForm h3");
-    if (heading) heading.textContent = "Add Hostel";
+  const q = query(messagesRef, orderBy("createdAt", "desc"), limit(REQUEST_PAGE_SIZE));
+  const unsubscribe = onSnapshot(q, (snapshot) => {
+    if (document.getElementById("messages") !== messagesDiv) return;
+    if (!initialSnapshotReceived) {
+      initialSnapshotReceived = true;
+      hasMoreMessages = snapshot.docs.length === REQUEST_PAGE_SIZE;
+      if (snapshot.docs.length) olderCursor = snapshot.docs[snapshot.docs.length - 1];
+    }
+    snapshot.docs.forEach((message) => messageDocuments.set(message.id, message));
+    loadEarlierButton.hidden = !hasMoreMessages;
+    renderMessages();
+  }, (error) => {
+    console.error("Could not load chat messages:", error);
+  });
+  trackPageListener(unsubscribe);
+}
+
+function showAccommodation(startPage: "home" | "list" = "home"): void {
+  stopConnectionUiListeners();
+  if (!currentUser || !currentProfile) {
+    showProfile();
+    return;
+  }
+  void openAccommodationModule({
+    app,
+    uid: currentUser.uid,
+    universityId: currentProfile.universityId,
+    campusId: currentProfile.campusId,
+    canManageListings: () => hasPermission("manageMarketplaceListings"),
+    onBack: showApp
+  }, startPage).catch((error: unknown) => {
+    console.error("Could not open accommodation:", error);
+    renderAccountStatus(`Accommodation could not be loaded. ${authErrorMessage(error)}`, true);
   });
 }
+
 function showProfile() {
+  stopConnectionUiListeners();
   stopConnectionUiListeners();
   if (!currentProfile) return;
 
@@ -3770,6 +3487,7 @@ function showDiscoverStudents(): void {
       <p id="discoverStatus" class="discover-status" role="status" aria-live="polite"><span class="discover-spinner" aria-hidden="true"></span>Loading student profiles...</p>
       <div id="discoverError" class="discover-status discover-status-error" role="alert" hidden></div>
       <section id="discoverResults" class="discover-results" aria-label="Discoverable student profiles"></section>
+      <button id="loadMoreDiscoverStudents" class="discover-clear" type="button" hidden>Load more students</button>
     </main>
   `;
 
@@ -3784,8 +3502,13 @@ function showDiscoverStudents(): void {
   const status = document.getElementById("discoverStatus") as HTMLParagraphElement;
   const errorMessage = document.getElementById("discoverError") as HTMLDivElement;
   const results = document.getElementById("discoverResults") as HTMLElement;
+  const loadMoreButton = document.getElementById("loadMoreDiscoverStudents") as HTMLButtonElement;
   let students: DiscoverableStudent[] = [];
   let relationships = new Map<string, ConnectionRecord>();
+  const loadedProfileDocuments = new Map<string, QueryDocumentSnapshot<DocumentData>>();
+  let profileCursor: QueryDocumentSnapshot<DocumentData> | null = null;
+  let loadedProfilePages = 0;
+  let loadingProfiles = false;
 
   const buildOptions = (
     select: HTMLSelectElement,
@@ -4013,39 +3736,77 @@ function showDiscoverStudents(): void {
 
   const discoverableQuery = query(
     collection(db, "publicProfiles"),
-    where("discoverable", "==", true)
+    where("discoverable", "==", true),
+    orderBy(documentId()),
+    limit(REQUEST_PAGE_SIZE)
   );
+  const updateStudentResults = () => {
+    students = uniqueUserDocuments([...loadedProfileDocuments.values()])
+      .filter((document) => {
+        const data = document.data();
+        const universityId = String(data.universityId ?? pilotUniversityId);
+        return (
+          data.discoverable === true &&
+          enabledUniversities.some((university) => university.id === universityId) &&
+          document.id !== currentProfile?.publicProfileId
+        );
+      })
+      .map((document) => {
+        const data = document.data();
+        return {
+          publicProfileId: document.id,
+          fullName: String(data.fullName ?? data.username ?? "Student"),
+          username: String(data.username ?? data.fullName ?? "student"),
+          universityId: String(data.universityId ?? pilotUniversityId),
+          course: String(data.course ?? ""),
+          yearOfStudy: normalizeYearOfStudy(data.yearOfStudy ?? data.year),
+          skills: typeof data.skills === "string" ? data.skills : "",
+          photoURL: typeof data.photoURL === "string" ? data.photoURL : ""
+        };
+      });
+    updateFilters();
+    renderResults();
+  };
+  loadMoreButton.addEventListener("click", async () => {
+    if (loadingProfiles || !profileCursor) return;
+    loadingProfiles = true;
+    loadMoreButton.disabled = true;
+    try {
+      const snapshot = await getDocs(query(
+        collection(db, "publicProfiles"),
+        where("discoverable", "==", true),
+        orderBy(documentId()),
+        startAfter(profileCursor),
+        limit(REQUEST_PAGE_SIZE)
+      ));
+      if (!document.getElementById("discoverResults")) return;
+      snapshot.docs.forEach((profile) => loadedProfileDocuments.set(profile.id, profile));
+      if (snapshot.docs.length) profileCursor = snapshot.docs[snapshot.docs.length - 1];
+      loadedProfilePages += 1;
+      loadMoreButton.hidden = snapshot.docs.length < REQUEST_PAGE_SIZE;
+      updateStudentResults();
+    } catch (error) {
+      console.error("Could not load more student profiles:", error);
+      errorMessage.textContent = "More student profiles could not be loaded. Please try again.";
+      errorMessage.hidden = false;
+    } finally {
+      loadingProfiles = false;
+      loadMoreButton.disabled = false;
+    }
+  });
   studentDiscoveryUnsubscribe = onSnapshot(
     discoverableQuery,
     (snapshot) => {
-      students = uniqueUserDocuments(snapshot.docs)
-        .filter((document) => {
-          const data = document.data();
-          const universityId = String(data.universityId ?? pilotUniversityId);
-          return (
-            data.discoverable === true &&
-            enabledUniversities.some((university) => university.id === universityId) &&
-            document.id !== currentProfile?.publicProfileId
-          );
-        })
-        .map((document) => {
-          const data = document.data();
-          return {
-            publicProfileId: document.id,
-            fullName: String(data.fullName ?? data.username ?? "Student"),
-            username: String(data.username ?? data.fullName ?? "student"),
-            universityId: String(data.universityId ?? pilotUniversityId),
-            course: String(data.course ?? ""),
-            yearOfStudy: normalizeYearOfStudy(data.yearOfStudy ?? data.year),
-            skills: typeof data.skills === "string" ? data.skills : "",
-            photoURL: typeof data.photoURL === "string" ? data.photoURL : ""
-          };
-        });
+      snapshot.docs.forEach((profile) => loadedProfileDocuments.set(profile.id, profile));
+      if (loadedProfilePages === 0) loadedProfilePages = 1;
+      if (loadedProfilePages === 1) {
+        if (snapshot.docs.length) profileCursor = snapshot.docs[snapshot.docs.length - 1];
+        loadMoreButton.hidden = snapshot.docs.length < REQUEST_PAGE_SIZE;
+      }
 
       errorMessage.hidden = true;
       status.hidden = true;
-      updateFilters();
-      renderResults();
+      updateStudentResults();
     },
     (error) => {
       console.error("Could not load discoverable student profiles:", error);
@@ -4241,6 +4002,7 @@ async function ensurePublicProfileRecord(): Promise<void> {
       }
       return id;
     });
+    invalidateStudentPublicProfileCache(uid);
     currentProfile = {
       ...currentProfile,
       publicProfileId,
@@ -4271,6 +4033,7 @@ async function syncPublicProfile(): Promise<void> {
     );
     transaction.set(doc(db, "publicProfileOwners", id), { uid }, { merge: true });
   });
+  invalidateStudentPublicProfileCache(uid);
 }
 
 async function saveStudentDiscoveryPreference(discoverable: boolean): Promise<boolean> {
@@ -4301,6 +4064,7 @@ async function saveStudentDiscoveryPreference(discoverable: boolean): Promise<bo
     }
     return id;
   });
+  invalidateStudentPublicProfileCache(uid);
   currentProfile = { ...currentProfile, discoverable, publicProfileId };
 
   if (currentProfile.legacyDocumentId) {
